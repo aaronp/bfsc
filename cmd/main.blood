@@ -1,7 +1,7 @@
 /// The same command as src/cli.ts, which is what npm installs: test/cli.test.ts runs both.
 namespace bfsc_cmd
 
-const VERSION: str = "0.1.1"
+const VERSION: str = "0.1.2"
 const OUTPUT: str = "\"abi\",\"evm.bytecode.object\",\"evm.deployedBytecode.object\""
 
 /// A small, fast Solidity compiler. Experimental and unaudited: use solc for anything that holds value.
