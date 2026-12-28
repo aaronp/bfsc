@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import solc from 'solc'
 import { load } from '../src/index'
 import * as built from '../src/built'
 import { hashes } from '../scripts/record'
@@ -19,6 +20,19 @@ test("a contract compiles to solc's output shape", () => {
 test('a mistake is an error, and what it cannot do says so', () => {
   expect(compile('contract C { uint x; function f() public pure returns (uint) { return x; } }').errors[0]).toMatchObject({ severity: 'error', type: 'TypeError' })
   expect(compile('contract C { function f(int a, uint b) public pure returns (int) { return a ** b; } }').errors[0]).toMatchObject({ severity: 'error', type: 'Unsupported' })
+})
+test('settings it would have to ignore are refused, or warned about', () => {
+  const run = (settings: object) => JSON.parse(bfsc.compile(JSON.stringify({ language: 'Solidity', sources: { 'C.sol': { content: 'contract C {}' } }, settings })))
+  // what it makes for Cancun runs on these too
+  for (const evmVersion of ['cancun', 'prague', 'osaka']) { const r = run({ evmVersion }); expect(r.errors).toBeUndefined(); expect(r.contracts['C.sol'].C).toBeDefined() }
+  for (const evmVersion of ['homestead', 'london', 'paris', 'shanghai']) { const r = run({ evmVersion }); expect(r.errors[0]).toMatchObject({ severity: 'error', type: 'Unsupported' }); expect(r.errors[0].message).toContain(evmVersion); expect(r.contracts).toBeUndefined() }
+  for (const wrong of [{ evmVersion: 'nope' }, { evmVersion: 5 }, { viaIR: 'x' }]) {
+    // in solc's words
+    expect(run(wrong).errors).toEqual(JSON.parse(solc.compile(JSON.stringify({ language: 'Solidity', sources: { 'C.sol': { content: 'contract C {}' } }, settings: wrong }))).errors)
+  }
+  expect(run({ viaIR: false }).errors).toBeUndefined()
+  const r = run({ viaIR: true })
+  expect(r.errors).toHaveLength(1); expect(r.errors[0]).toMatchObject({ severity: 'warning', type: 'Warning' }); expect(r.contracts['C.sol'].C).toBeDefined()
 })
 test('calls to a deployed library leave places for its address, filled in from settings.libraries', () => {
   const at = `0x${'aB'.repeat(20)}`, out = { '*': { '*': ['abi', 'evm.bytecode', 'evm.deployedBytecode'] } }

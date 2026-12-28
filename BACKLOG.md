@@ -8,8 +8,6 @@ when a check in `test/` would catch it coming back. *Good first* ones are small 
 1. **An outside review.** Until then, nothing that holds value.
 2. **Contracts that never deploy in the tests.** 23 in `test/corpus.sh` need constructor arguments that random ones never hit, so
    only their ABI and the failed deployment are compared. They need entries in `test/setup.ts`. *Good first.*
-3. **Settings are ignored without a word.** Asked for `evmVersion: "paris"`, it answers with Cancun code, which can fail on an older
-   chain. Refuse any version before Cancun. Warn on `viaIR: true`, whose order of evaluation differs.
 
 ## P1: reach
 
@@ -34,7 +32,7 @@ when a check in `test/` would catch it coming back. *Good first* ones are small 
 2. **Programs refused that solc accepts:** a parameter or function with the same name as an imported library or a type.
 3. **Smaller, cheaper code**: repeated storage reads, needless temporaries. OpenZeppelin's `Math` is 30% larger than solc's.
 4. **`methodIdentifiers`, `gasEstimates`**, named mapping keys in getter ABIs, `layout at`.
-5. **Other EVM versions.** Always Cancun today; Solady's `clz` files need Osaka.
+5. **Other EVM versions.** Always Cancun's code today, and older versions are refused. Solady's `clz` files need Osaka.
 6. **Constants over 512 bits** on the way to a smaller result.
 7. **A smaller wasm.**
 8. **Blood upgrades.** Pinned to 0.0.25, which is pre-alpha; `uint/` is a copy of its package.

@@ -49,13 +49,32 @@ fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>) -> str {
     "{\"linkReferences\":{${std.text.join(files, ",")}},\"object\":\"${std.text.join(parts, "")}\"}"
 }
 
-fn bad(e: str) -> str { "{\"errors\":[{\"component\":\"general\",\"formattedMessage\":${esc(e)},\"message\":${esc(e)},\"severity\":\"error\",\"type\":\"JSONError\"}]}" }
+/// A message that isn't about a place in the source.
+fn note(severity: str, kind: str, e: str) -> str { "{\"component\":\"general\",\"formattedMessage\":${esc(e)},\"message\":${esc(e)},\"severity\":\"$severity\",\"type\":\"$kind\"}" }
+fn bad(e: str) -> str { "{\"errors\":[${note("error", "JSONError", e)}]}" }
 pub fn compile(input: [u8]) -> str {
     let a = Ast.new()
     let json = try { std.json.Value.parse_bytes(input)? } catch { _ => return bad("the input isn't JSON") }
     let .Some(sources) = json.get_view("sources") else { return bad("no sources") }
     let .Object { keys, values } = sources else { return bad("no sources") }
     let sel: Option<std.json.Value> = match json.get_view("settings") { .Some(s) => match s.get_view("outputSelection") { .Some(o) => .Some(o.to_owned()), .None => .None }, .None => .None }
+    let errors: Vec<str> = []
+    if json.get_view("settings") is .Some(s) {
+        if s.get_view("evmVersion") is .Some(x) {
+            let .Some(v) = x.as_str() else { return bad("evmVersion must be a string.") }
+            let old: Vec<str> = ["homestead", "tangerineWhistle", "spuriousDragon", "byzantium", "constantinople", "petersburg", "istanbul", "berlin", "london", "paris", "shanghai"]
+            if old.contains(v) {
+                return "{\"errors\":[${note("error", "Unsupported", "bfsc can't compile this: its code needs the Cancun EVM or later, and evmVersion is $v")}]}"
+            }
+            // Cancun's code runs on the later ones
+            let ok: Vec<str> = ["cancun", "prague", "osaka"]
+            if !ok.contains(v) { return bad("Invalid EVM version requested.") }
+        }
+        if s.get_view("viaIR") is .Some(x) {
+            let .Some(ir) = x.as_bool() else { return bad("\"settings.viaIR\" must be a Boolean.") }
+            if ir { errors.push(note("warning", "Warning", "bfsc ignores viaIR: where Solidity leaves the order of evaluation open, this code follows solc without it")) }
+        }
+    }
     let libs: Map<str, str> = Map.new()
     if json.get_view("settings") is .Some(s) { if s.get_view("libraries") is .Some(l) { if l is .Object { keys: in_files, values: sets } {
         for i in 0..in_files.len() { if sets[i] is .Object { keys: names, values: ats } { for j in 0..names.len() {
@@ -75,7 +94,6 @@ pub fn compile(input: [u8]) -> str {
     for f in a.files { names.files.push(File { name: f.name.clone(), base: f.base, imports: [], decls: [] }) }
     a = try { link(move a)? } catch { e => return "{\"errors\":[${problem(names, e)}]}" }
     let b = Built { objs: Map.new(), events: Map.new(), errors: Map.new(), seen: Set.new() }
-    let errors: Vec<str> = []
     let files: Vec<str> = []
     let failed = false
     for f in 0..a.files.len() {
@@ -88,7 +106,7 @@ pub fn compile(input: [u8]) -> str {
                 abi(a, id, b.events.lookup(id) ?? [], b.errors.lookup(id) ?? [])?
             } catch { e => { errors.push(problem(a, e)); failed = true; continue } }
             let run = b.objs.lookup(2 * id) ?? Object.none()
-            if run.code.len() > 24576 { errors.push("{\"component\":\"general\",\"formattedMessage\":\"\",\"message\":${esc("${d.0} is ${run.code.len()} bytes, over the 24576 a chain accepts")},\"severity\":\"warning\",\"type\":\"Warning\"}") }
+            if run.code.len() > 24576 { errors.push(note("warning", "Warning", "${d.0} is ${run.code.len()} bytes, over the 24576 a chain accepts")) }
             cs.push("${esc(d.0)}:{\"abi\":$r,\"evm\":{\"bytecode\":${code_json(a, b, 2 * id + 1, libs)},\"deployedBytecode\":${code_json(a, b, 2 * id, libs)}}}")
         }
         if cs.len() > 0 { files.push("${esc(a.files[f].name)}:{${std.text.join(cs, ",")}}") }
