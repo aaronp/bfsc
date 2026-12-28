@@ -3,11 +3,14 @@ namespace bfsc
 // Code generation. A variable has a stack slot; if DUP or SWAP can't reach it, the function is generated again with
 // that variable in memory instead, at a fixed address in a frame below the heap.
 
+/// own: how long its instructions are, before what it carries. marks: from where on they have which source. jumps: which go
+/// into a function (true) or out of one.
 /// links: which library's address goes where. tails: where the metadata's hash of which contract goes.
-pub struct Object { code: Vec<u8>, imms: Vec<(u64, u64)>, links: Vec<(u64, u64)>, tails: Vec<(u64, u64)> }
-pub fn Object.none() -> Object { Object { code: [], imms: [], links: [], tails: [] } }
+pub struct Object { own: u64, marks: Vec<(u64, u64)>, jumps: Vec<(u64, bool)>, code: Vec<u8>, imms: Vec<(u64, u64)>, links: Vec<(u64, u64)>, tails: Vec<(u64, u64)> }
+pub fn Object.none() -> Object { Object { own: 0, marks: [], jumps: [], code: [], imms: [], links: [], tails: [] } }
 
 struct Gen {
+    src: u64, marks: Vec<(u64, u64)>, jumps: Vec<(u64, bool)>
     code: Vec<u8>, labels: Vec<u64>, fixes: Vec<(u64, u64)>, h: u64
     pos: Vec<u64>, spill: Vec<bool>, mem: Vec<u64>, again: bool
     exits: Vec<(u64, u64, bool)>, fn_label: Vec<u64>, uses: Vec<u64>, small: Vec<bool>, queue: Vec<u64>, active: Vec<bool>
@@ -15,6 +18,16 @@ struct Gen {
     calls: Vec<(u64, u64)>, me: u64, links: Vec<(u64, u64)>
 }
 
+/// What comes next has this source. NONE leaves it as it is.
+fn Gen.from(mut g: Gen, src: u64) { if src != NONE && src != g.src { g.turn(src) } }
+fn Gen.turn(mut g: Gen, src: u64) {
+    g.src = src
+    let n = g.marks.len()
+    if n > 0 { if g.marks[n - 1].0 == g.code.len() { g.marks[n - 1].1 = src; return } }
+    g.marks.push((g.code.len(), src))
+}
+/// The jump just written goes into a function, or out of one.
+fn Gen.jumped(mut g: Gen, into: bool) { g.jumps.push((g.code.len() - 1, into)) }
 fn Gen.op(mut g: Gen, b: u8) { g.code.push(b) }
 fn Gen.push_be(mut g: Gen, v: uint.U256) {
     let b = v.to_be_bytes()
@@ -80,6 +93,12 @@ fn Gen.args(mut g: Gen, ir: Ir, args: Vec<u64>) { let i = args.len(); while i > 
 
 /// Leaves the expression's results on the stack.
 fn Gen.x(mut g: Gen, ir: Ir, id: u64) {
+    let was = g.src
+    g.from(ir.x_src[id])
+    g.x2(ir, id)
+    if g.src != was { g.turn(was) }
+}
+fn Gen.x2(mut g: Gen, ir: Ir, id: u64) {
     match ir.xs[id] {
         .Lit { v } => g.push(v)
         .Var { id: v } => g.read(v)
@@ -93,6 +112,7 @@ fn Gen.x(mut g: Gen, ir: Ir, id: u64) {
             g.args(ir, args)
             g.x(ir, p)
             g.op(0x56)
+            g.jumped(true)
             g.place(back)
             g.h = h + rets
             g.calls.push((g.me, NONE))
@@ -185,6 +205,7 @@ fn Gen.call(mut g: Gen, ir: Ir, f: u64, args: Vec<u64>) {
     g.args(ir, args)
     let l = g.fn_ref(f)
     g.jump(l)
+    g.jumped(true)
     g.place(back)
     g.h = h + k.rets.len()
 }
@@ -226,6 +247,7 @@ fn Gen.block(mut g: Gen, ir: Ir, b: u64) -> bool {
     false
 }
 fn Gen.cond(mut g: Gen, ir: Ir, c: u64, l: u64, when: bool) {
+    g.from(ir.x_src[c])
     match ir.xs[c] {
         .Op { code, args } if code == 0x15 => return g.cond(ir, args[0], l, !when)
         .Op { code, args } if code == 0x14 && !when => { g.args(ir, args); g.op(0x18); g.h -= 1; g.jumpi(l); return }
@@ -252,6 +274,13 @@ fn Gen.cond(mut g: Gen, ir: Ir, c: u64, l: u64, when: bool) {
     g.jumpi(l)
 }
 fn Gen.stmt(mut g: Gen, ir: Ir, s: u64) -> bool {
+    let was = g.src
+    g.from(ir.s_src[s])
+    let dead = g.stmt2(ir, s)
+    if g.src != was { g.turn(was) }
+    dead
+}
+fn Gen.stmt2(mut g: Gen, ir: Ir, s: u64) -> bool {
     match ir.ss[s] {
         .Let { vars, x } => { if x == NONE { g.zeros(vars) } else { g.x(ir, x); g.bind(vars) } }
         .Set { vars, x } => {
@@ -309,6 +338,7 @@ fn Gen.func(mut g: Gen, ir: Ir, f: u64) {
     let k = ir.fns[f]
     let l = g.fn_label[f]
     g.me = f
+    g.turn(k.src)
     g.place(l)
     let n = k.params.len()
     let m = k.rets.len()
@@ -359,6 +389,7 @@ fn Gen.func(mut g: Gen, ir: Ir, f: u64) {
         slots.swap(top, wrong)
     }
     g.op(0x56)
+    g.jumped(false)
 }
 
 fn count(ir: Ir, x: u64, mut uses: Vec<u64>, mut size: u64) {
@@ -446,6 +477,7 @@ pub fn emit(ir: Ir, main: u64, reserved: u64, data: Vec<Object>, tail: (u64, u64
         round += 1
         if round > 200 { fail Err { msg: "could not place every variable", at: 0, sure: false } }
         let g = Gen {
+            src: NONE, marks: [], jumps: []
             code: [], labels: [], fixes: [], h: 0, pos: Vec.filled(ir.vars, 0), spill: spill.clone(), mem: mem.clone(), again: false
             exits: Vec.filled(ir.ids, (0, 0, false)), fn_label: Vec.filled(nf, NONE), uses: uses.clone(), small: small.clone(), queue: [], active: Vec.filled(nf, false)
             panics: [], nope: NONE, imms: [], heap, sizes: [], data: [], calls: [], me: main, links: []
@@ -483,6 +515,7 @@ pub fn emit(ir: Ir, main: u64, reserved: u64, data: Vec<Object>, tail: (u64, u64
                 continue
             }
         }
+        g.turn(NONE)
         for i in 0..g.panics.len() {
             let (code, l) = g.panics[i]
             g.place(l)
@@ -497,6 +530,7 @@ pub fn emit(ir: Ir, main: u64, reserved: u64, data: Vec<Object>, tail: (u64, u64
             g.code[p] = (to / 256).to_u8()
             g.code[p + 1] = (to % 256).to_u8()
         }
+        let own = g.code.len()
         let starts: Vec<u64> = []
         let tails: Vec<(u64, u64)> = []
         if data.len() > 0 || tail.1 > 0 { g.op(0xfe) }
@@ -509,8 +543,8 @@ pub fn emit(ir: Ir, main: u64, reserved: u64, data: Vec<Object>, tail: (u64, u64
             g.code[p] = (v / 256).to_u8()
             g.code[p + 1] = (v % 256).to_u8()
         }
-        let Gen { code, imms, links, .. } = move g
-        return Object { code, imms, links, tails }
+        let Gen { marks, jumps, code, imms, links, .. } = move g
+        return Object { own, marks, jumps, code, imms, links, tails }
     }
     Object.none()
 }

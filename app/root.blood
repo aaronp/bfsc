@@ -17,17 +17,17 @@ fn wanted(sel: Option<std.json.Value>, file: str, name: str) -> bool {
     for f in [file.clone(), "*"] { if s.get_view(f) is .Some(m) { if m.get_view("*") is .Some(_) { return true }; if m.get_view(name) is .Some(_) { return true } } }
     false
 }
-/// Whether the caller asked for the output `what` itself, or everything, of `name` in `file`.
+/// Whether the caller asked for the output `what`, something it is part of, or everything, of `name` in `file`.
 fn asks(sel: Option<std.json.Value>, file: str, name: str, what: str) -> bool {
     let .Some(s) = sel else { return false }
     for f in [file.clone(), "*"] { if s.get_view(f) is .Some(m) { for n in [name.clone(), "*"] { if m.get_view(n) is .Some(l) { if l is .List { items } {
-        for i in 0..items.len() { let w = items[i].as_str() ?? ""; if w == what || w == "*" { return true } }
+        for i in 0..items.len() { let w = items[i].as_str() ?? ""; if w == what || w == "*" || what.starts_with("$w.") { return true } }
     } } } } }
     false
 }
 /// An object's code and `linkReferences`. A library without an address in `libs` ("file:Name" to 40 hex digits) leaves
 /// solc's placeholder for a linker to fill in.
-fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>, mut m: Meta) -> str fails { Err } {
+fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>, map: str, mut m: Meta) -> str fails { Err } {
     let o = b.objs.lookup(id) ?? Object.none()
     // the ends of the code, now that every contract is built; `cborAuxdata` says where they are, as Solar does
     let ends: Vec<(str, Vec<str>)> = []
@@ -62,7 +62,7 @@ fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>, mut m: Meta) -> str
         if names.len() > 0 { files.push("${esc(a.files[f].name)}:{${std.text.join(names, ",")}}") }
     }
     let imms = if id % 2 == 0 { "\"immutableReferences\":${immutables(a, id / 2, o)?}," } else { "" }
-    "{\"cborAuxdata\":${grouped(ends, true)},$imms\"linkReferences\":{${std.text.join(files, ",")}},\"object\":\"${std.text.join(parts, "")}\"}"
+    "{\"cborAuxdata\":${grouped(ends, true)},$imms\"linkReferences\":{${std.text.join(files, ",")}},\"object\":\"${std.text.join(parts, "")}\"$map}"
 }
 
 /// A message that isn't about a place in the source.
@@ -163,6 +163,7 @@ pub fn compile(input: [u8]) -> str {
             made.push((f, d.0.clone(), id, r))
         }
     }
+    let sources: Vec<(str, str)> = []
     // with nothing refused yet, the mistakes that don't stop a build
     let ds = Defs { bases: [], own: [] }
     if !failed { ds = try { check(a, b)? } catch { e => { errors.push(problem(a, e)); made = []; Defs { bases: [], own: [] } } } }
@@ -171,6 +172,8 @@ pub fn compile(input: [u8]) -> str {
         let m = Meta { docs: Docs { texts, ds }, asked, libs: libs.clone(), files: Map.new(), done: Map.new() }
         // the contracts inside others too: their constructors may add events and errors to their ABIs
         if b.tail > 0 { for x in made { for t in (b.objs.lookup(2 * x.2 + 1) ?? Object.none()).tails { build(a, t.0, true, mut b, [])? } } }
+        let ids = file_ids(a)
+        for f in 0..a.files.len() { sources.push((a.files[f].name.clone(), "{\"id\":${ids[f]}}")) }
         let i: u64 = 0
         while i < made.len() {
             let f = made[i].0
@@ -189,13 +192,18 @@ pub fn compile(input: [u8]) -> str {
                     }
                     more = "$more,\"$what\":$x"
                 }
-                cs.push("${esc(name)}:{\"abi\":$r,\"evm\":{\"bytecode\":${code_json(a, b, 2 * id + 1, libs, mut m)?},\"deployedBytecode\":${code_json(a, b, 2 * id, libs, mut m)?}}$more}")
+                let maps: Vec<str> = []
+                for x in [("bytecode", 2 * id + 1), ("deployedBytecode", 2 * id)] {
+                    let o = b.objs.lookup(x.1) ?? Object.none()
+                    maps.push(if asks(sel, a.files[f].name, name, "evm.${x.0}.sourceMap") { ",\"sourceMap\":\"${source_map(a, o, ids)}\"" } else { "" })
+                }
+                cs.push("${esc(name)}:{\"abi\":$r,\"evm\":{\"bytecode\":${code_json(a, b, 2 * id + 1, libs, maps[0], mut m)?},\"deployedBytecode\":${code_json(a, b, 2 * id, libs, maps[1], mut m)?}}$more}")
                 i += 1
             }
             files.push("${esc(a.files[f].name)}:{${std.text.join(cs, ",")}}")
         }
     } catch { e => { errors.push(problem(a, e)); files = [] } }
-    "{\"contracts\":{${std.text.join(files, ",")}}${if errors.len() > 0 { ",\"errors\":[${std.text.join(errors, ",")}]" } else { "" }}}"
+    "{\"contracts\":{${std.text.join(files, ",")}}${if errors.len() > 0 { ",\"errors\":[${std.text.join(errors, ",")}]" } else { "" }},\"sources\":${object(sources)}}"
 }
 @export("bfsc_compile")
 pub fn bfsc_compile(input: [u8], mut out: [u8]) -> u64 {

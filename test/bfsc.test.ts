@@ -45,7 +45,7 @@ test('calls to a deployed library leave places for its address, filled in from s
     // solc's name for "d/x.sol:L"
     for (const p of places) { expect(p.length).toBe(20); expect(object.slice(2 * p.start, 2 * p.start + 40)).toBe('__$4c86d3441f4d4c506b09d427941d3fd2b3$__') }
     expect(object.split('__$')).toHaveLength(places.length + 1)
-    expect(linked[part]).toEqual({ cborAuxdata: {}, ...(part === 'deployedBytecode' && { immutableReferences: {} }), linkReferences: {}, object: object.replace(/__\$\w+\$__/g, at.slice(2).toLowerCase()) })
+    expect(linked[part]).toEqual({ cborAuxdata: {}, ...(part === 'deployedBytecode' && { immutableReferences: {} }), linkReferences: {}, object: object.replace(/__\$\w+\$__/g, at.slice(2).toLowerCase()), sourceMap: evm[part].sourceMap })
   }
   expect(run({ 'd/x.sol': { L: '0x12' } }).errors[0].severity).toBe('error')
 })

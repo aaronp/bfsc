@@ -36,16 +36,17 @@ pub enum S {
     PanicIf { c: u64, code: u64 }
     RevertIf { c: u64 }
 }
-pub struct IrFn { name: str, params: Vec<u64>, rets: Vec<u64>, body: u64, leave: u64, defined: bool }
-pub struct Ir { xs: Vec<X>, ss: Vec<S>, blocks: Vec<Vec<u64>>, fns: Vec<IrFn>, names: Map<str, u64>, vars: u64, ids: u64, cur: u64, tick: u64, bug: str, frozen: Set<u64> }
+pub struct IrFn { name: str, params: Vec<u64>, rets: Vec<u64>, body: u64, leave: u64, defined: bool, src: u64 }
+/// src: the source of what is being built, or NONE for a helper, which takes its caller's. x_src, s_src: that of each node.
+pub struct Ir { src: u64, x_src: Vec<u64>, s_src: Vec<u64>, xs: Vec<X>, ss: Vec<S>, blocks: Vec<Vec<u64>>, fns: Vec<IrFn>, names: Map<str, u64>, vars: u64, ids: u64, cur: u64, tick: u64, bug: str, frozen: Set<u64> }
 
 pub fn Ir.new() -> Ir {
-    let ir = Ir { xs: [], ss: [], blocks: [], fns: [], names: Map.new(), vars: 0, ids: 0, cur: 0, tick: 0, bug: "", frozen: Set.new() }
+    let ir = Ir { src: NONE, x_src: [], s_src: [], xs: [], ss: [], blocks: [], fns: [], names: Map.new(), vars: 0, ids: 0, cur: 0, tick: 0, bug: "", frozen: Set.new() }
     ir.blocks.push([])
     ir
 }
 pub fn w(n: u64) -> uint.U256 { uint.U256.from_u64(n) }
-pub fn Ir.x(mut ir: Ir, move x: X) -> u64 { ir.xs.push(move x); ir.xs.len() - 1 }
+pub fn Ir.x(mut ir: Ir, move x: X) -> u64 { ir.xs.push(move x); ir.x_src.push(ir.src); ir.xs.len() - 1 }
 pub fn Ir.lit(mut ir: Ir, v: uint.U256) -> u64 { ir.x(X.Lit { v }) }
 pub fn Ir.n(mut ir: Ir, v: u64) -> u64 { ir.x(X.Lit { v: w(v) }) }
 pub fn Ir.v(mut ir: Ir, id: u64) -> u64 { ir.x(X.Var { id }) }
@@ -56,6 +57,7 @@ pub fn Ir.lit_of(ir: Ir, x: u64) -> Option<uint.U256> { match ir.xs[x] { .Lit { 
 pub fn Ir.simple(ir: Ir, x: u64) -> bool { ir.xs[x] is .Lit { .. } | .Var { .. } }
 pub fn Ir.st(mut ir: Ir, move s: S) {
     ir.ss.push(move s)
+    ir.s_src.push(ir.src)
     ir.tick += 1
     let n = ir.ss.len() - 1
     ir.blocks[ir.cur].push(n)
@@ -124,7 +126,7 @@ pub fn Ir.do_op(mut ir: Ir, code: u8, move args: Vec<u64>) { let x = ir.x(X.Op {
 pub fn Ir.func(mut ir: Ir, name: str) -> u64 {
     if ir.names.lookup_str(name) is .Some(f) { return f }
     let leave = ir.id()
-    ir.fns.push(IrFn { name: name.clone(), params: [], rets: [], body: NONE, leave, defined: false })
+    ir.fns.push(IrFn { name: name.clone(), params: [], rets: [], body: NONE, leave, defined: false, src: NONE })
     let f = ir.fns.len() - 1
     ir.names.insert(name.clone(), f)
     f
@@ -150,12 +152,14 @@ pub fn results(code: u8) -> u64 {
 /// What a name outside the assembly block stands for: a variable, or a value that can only be read.
 pub struct Outer { name: str, id: u64, x: u64 }
 
-struct Yul { s: str, i: u64, tok: str, at: u64, vars: Vec<(str, u64)>, fns: Vec<(str, u64)>, outer: Vec<Outer>, assigned: Vec<u64>, brk: u64, cont: u64, leave: u64, floor: u64, touch: u64, quits: bool, used: Vec<u64> }
+/// last: where the token before it ends. base: where `s` is in the sources.
+struct Yul { last: u64, base: u64, s: str, i: u64, tok: str, at: u64, vars: Vec<(str, u64)>, fns: Vec<(str, u64)>, outer: Vec<Outer>, assigned: Vec<u64>, brk: u64, cont: u64, leave: u64, floor: u64, touch: u64, quits: bool, used: Vec<u64> }
 
 fn Yul.next(mut y: Yul) fails { Err } {
     let s: [u8] = y.s
     let n = s.len()
     let i = y.i
+    y.last = i
     while i < n {
         if s[i] <= 32 { i += 1 }
         else if s[i] == '/' && i + 1 < n && s[i + 1] == '/' { while i < n && s[i] != '\n' { i += 1 } }
@@ -189,6 +193,7 @@ fn Yul.find(y: Yul, name: str) -> Option<u64> {
     .None
 }
 fn Yul.expr(mut y: Yul, mut ir: Ir) -> u64 fails { Err } {
+    let from = y.i - y.tok.len()
     let t = y.word()?
     if t.len() == 0 { fail Err { msg: "assembly: unexpected end", at: y.at, sure: false } }
     let c = t.byte(0)
@@ -214,6 +219,13 @@ fn Yul.expr(mut y: Yul, mut ir: Ir) -> u64 fails { Err } {
     }
     let args: Vec<u64> = []
     while !y.eat(")")? { if args.len() > 0 { y.want(",")? }; args.push(y.expr(mut ir)?) }
+    let src = ir.src
+    if y.at != NONE { ir.src = span(y.base + from, y.base + y.last) }
+    let r = y.apply(mut ir, t, move args)?
+    ir.src = src
+    r
+}
+fn Yul.apply(mut y: Yul, mut ir: Ir, t: str, move args: Vec<u64>) -> u64 fails { Err } {
     let i = y.fns.len()
     while i > 0 { i -= 1; if y.fns[i].0 == t { let f = y.fns[i].1; return ir.x(X.Call { f, args }) } }
     if t == "heap" { return ir.x(X.Heap) }
@@ -267,6 +279,7 @@ fn Yul.func(mut y: Yul, mut ir: Ir, f: u64) fails { Err } {
     let body = y.block(mut ir)?
     ir.fns[f].body = body
     ir.fns[f].defined = true
+    ir.fns[f].src = ir.src
     y.leave = leave
     y.brk = brk
     y.cont = cont
@@ -391,9 +404,9 @@ fn touches(code: u8) -> u64 {
     else if (code >= 0x30 && code <= 0x34) || code == 0x3a || code == 0x3b || code == 0x3c || (code >= 0x3f && code <= 0x4a) || code == 0x54 || code == 0x5a || code == 0x5c || code == 0xfa { 1 } else { 0 }
 }
 pub struct Asm { assigned: Vec<u64>, used: Vec<u64>, touch: u64, quits: bool }
-/// Compiles an assembly block into the current block; returns the outer variables it assigned and what it does.
+/// Compiles an assembly block, which `ir.src` ends with, into the current block; returns the outer variables it assigned and what it does.
 pub fn Ir.assembly(mut ir: Ir, text: str, move outer: Vec<Outer>, at: u64) -> Asm fails { Err } {
-    let y = Yul { s: text.clone(), i: 0, tok: "", at, vars: [], fns: [], outer: move outer, assigned: [], brk: NONE, cont: NONE, leave: NONE, floor: 0, touch: 0, quits: false, used: [] }
+    let y = Yul { last: 0, base: ir.src / 0x1_0000_0000 + ir.src % 0x1_0000_0000 - text.len(), s: text.clone(), i: 0, tok: "", at, vars: [], fns: [], outer: move outer, assigned: [], brk: NONE, cont: NONE, leave: NONE, floor: 0, touch: 0, quits: false, used: [] }
     y.next()?
     let body = y.block(mut ir)?
     let id = ir.id()
@@ -403,10 +416,13 @@ pub fn Ir.assembly(mut ir: Ir, text: str, move outer: Vec<Outer>, at: u64) -> As
 }
 /// Defines the compiler's own helpers: `function name(..) -> .. { .. }`, any number.
 pub fn Ir.helper(mut ir: Ir, text: str) {
-    let y = Yul { s: text.clone(), i: 0, tok: "", at: NONE, vars: [], fns: [], outer: [], assigned: [], brk: NONE, cont: NONE, leave: NONE, floor: 0, touch: 0, quits: false, used: [] }
+    let y = Yul { last: 0, base: 0, s: text.clone(), i: 0, tok: "", at: NONE, vars: [], fns: [], outer: [], assigned: [], brk: NONE, cont: NONE, leave: NONE, floor: 0, touch: 0, quits: false, used: [] }
+    let src = ir.src
+    ir.src = NONE
     let was = ir.open()
     let bad = try { y.next()?; while y.tok != "" { y.stmt(mut ir)? }; "" } catch { Err { msg, .. } => msg }
     let _ = ir.close(was)
+    ir.src = src
     // a helper that doesn't parse is this compiler's bug: `emit` refuses
     if bad != "" { ir.bug = "helper: $bad in $text" }
 }

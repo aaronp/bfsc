@@ -44,6 +44,12 @@ fn C.effect(mut c: C, a: Ast, e: u64) fails { Err } {
 }
 pub fn C.stmt(mut c: C, a: Ast, s: u64) fails { Err } {
     c.at = a.st_at[s]
+    let src = c.ir.src
+    c.ir.src = a.st_src[s]
+    c.stmt2(a, s)?
+    c.ir.src = src
+}
+fn C.stmt2(mut c: C, a: Ast, s: u64) fails { Err } {
     match a.st[s] {
         .Block { items, unchecked } => {
             let (n, u, sc) = (c.locals.len(), c.unchecked, c.scope)
@@ -363,6 +369,7 @@ fn C.lower(mut c: C, a: Ast, f: u64) fails { Err } {
     c.contract = g.contract
     c.file = g.file
     c.at = g.at
+    c.ir.src = a.spans.lookup(8 * f) ?? NONE
     c.own = f
     c.unset = []
     c.unique(a, g.params, g.rets)?
@@ -393,6 +400,7 @@ fn C.lower(mut c: C, a: Ast, f: u64) fails { Err } {
     c.ir.fns[x].rets = rets
     c.ir.fns[x].body = body
     c.ir.fns[x].defined = true
+    c.ir.fns[x].src = c.ir.src
 }
 /// Whether a body's last statement returns or reverts.
 fn ends(a: Ast, s: u64) -> bool {

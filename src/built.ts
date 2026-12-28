@@ -1,3 +1,3 @@
 // Written by build.sh: sha256 of the Blood sources and of the bfsc.wasm they gave.
-export const SOURCE = 'e9aea68b32b3b8342b30c8f21d156e0a456538f169d470742660c7be1669399b'
-export const WASM = '7f6ef707e443eede14c9f67cfa8fd3e71a29b3bdd7f4bc6b07d0d75943486b4e'
+export const SOURCE = '26417972b79e069fc8278672f125797277582a2077c3ee8b119a9c46d5612ed1'
+export const WASM = '48de0c8a820258dccf78b9ddf33e232e436d0abad3cdd0f99e8c99a640d56137'

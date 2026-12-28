@@ -12,8 +12,8 @@ when a check in `test/` would catch it coming back. *Good first* ones are small 
 ## P1: reach
 
 1. **Block explorers.** They verify a contract by compiling it again, so they need to run bfsc, and Sourcify and Blockscout
-   already do that for [Solar](https://github.com/paradigmxyz/solar), another compiler that isn't solc. Of the
-   outputs Sourcify's `SolarCompilation.ts` asks for, only the source maps are missing. Then a pull request to each. Etherscan decides for itself.
+   already do that for [Solar](https://github.com/paradigmxyz/solar), another compiler that isn't solc. bfsc gives
+   every output Sourcify's `SolarCompilation.ts` asks for. Next, a pull request to each. Etherscan decides for itself.
 2. **Function pointers**: internal ones in storage, external ones in structs, memory arrays and events; packed encoding of nested arrays and structs.
 3. **Every error, with solc's codes and lines.** Today it reports the first per contract. Then warnings.
 4. **Speed of the checks** for unreachable code: `example/Token.sol` takes about half as long again as before they were added.
@@ -27,6 +27,7 @@ when a check in `test/` would catch it coming back. *Good first* ones are small 
    - a function's name where a type belongs, in code nothing calls; a `using` operator whose function returns the wrong type
    - documentation: unknown tags, and `@inheritdoc`, `@param` and `@return` naming the wrong thing
    - unknown keys in the input's settings
+   - a function named `this` or `super`
    - an event's name assigned to a string; in assembly, `x := return(a, b)`, which gives no value
    - names in assembly that shadow others; overloads that only clash once ABI-encoded; `abi.encode` of a function in
      code nothing calls; a pointer left unassigned after a call that might always revert

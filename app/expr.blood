@@ -24,6 +24,7 @@ fn C.pin(mut c: C, mut words: Vec<u64>, m: Mark) {
         let id = c.ir.fresh()
         let _ = c.ir.frozen.insert(id)
         c.ir.ss.push(S.Let { vars: vec1(id), x: words[i] })
+        c.ir.s_src.push(c.ir.src)
         let n = c.ir.ss.len() - 1
         let _ = c.ir.blocks[m.blk].insert(pos, n) catch { _ => () }
         pos += 1
@@ -798,8 +799,11 @@ fn C.elem_place(mut c: C, a: Ast, ty: u64, slot0: u64, i0: u64, check: bool) -> 
 pub fn C.node(mut c: C, a: Ast, id: u64) -> Lv fails { Err } {
     let was = c.at
     c.at = a.ex_at[id]
+    let src = c.ir.src
+    c.ir.src = a.ex_src[id]
     let r = c.node2(a, id)?
     c.at = was
+    c.ir.src = src
     r
 }
 fn C.node2(mut c: C, a: Ast, id: u64) -> Lv fails { Err } {

@@ -1,0 +1,55 @@
+namespace bfsc
+
+// `sourceMap`: which source each instruction comes from, in solc's compressed form.
+// https://docs.soliditylang.org/en/latest/internals/source_mappings.html
+
+/// A place in the sources, in one number: where it starts, and how long it is.
+pub fn span(at: u64, to: u64) -> u64 { at * 0x1_0000_0000 + (to - at) }
+/// Each file's number, `sources.<name>.id`: its place among the names in order.
+pub fn file_ids(a: Ast) -> Vec<u64> {
+    let names: Vec<(str, u64)> = []
+    for i in 0..a.files.len() { names.push((a.files[i].name.clone(), i)) }
+    names.sort_by_key { x => x.0.clone() }
+    let out: Vec<u64> = Vec.filled(names.len(), 0)
+    for i in 0..names.len() { out[names[i].1] = i }
+    out
+}
+/// ponytail: the last field, how many modifiers deep, is always 0
+pub fn source_map(a: Ast, o: Object, ids: Vec<u64>) -> str {
+    let out = ""
+    let (m, j, i): (u64, u64, u64) = (0, 0, 0)
+    let (start, len, file, jump) = ("-1", "-1", "-1", "")
+    let (s, l, f) = ("-1", "-1", "-1")
+    while i < o.own {
+        let moved = false
+        while m < o.marks.len() { if o.marks[m].0 > i { break }; m += 1; moved = true }
+        if moved {
+            let src = o.marks[m - 1].1
+            if src == NONE { s = "-1"; l = "-1"; f = "-1" } else {
+                let at = src / 0x1_0000_0000
+                // the last file that starts before it
+                let (lo, hi): (u64, u64) = (0, a.files.len())
+                while hi - lo > 1 { let mid = (lo + hi) / 2; if a.files[mid].base <= at { lo = mid } else { hi = mid } }
+                s = "${at - a.files[lo].base}"
+                l = "${src % 0x1_0000_0000}"
+                f = "${ids[lo]}"
+            }
+        }
+        let k = "-"
+        if j < o.jumps.len() { if o.jumps[j].0 == i { k = if o.jumps[j].1 { "i" } else { "o" }; j += 1 } }
+        // what is as before is left out, and so are the colons after the last that isn't
+        let n: u64 = if i == 0 { 5 } else if k != jump { 4 } else if f != file { 3 } else if l != len { 2 } else if s != start { 1 } else { 0 }
+        if i > 0 { out.push_byte(';') }
+        if s != start { out.push(s); start = s.clone() }
+        if n > 1 { out.push_byte(':') }
+        if l != len { out.push(l); len = l.clone() }
+        if n > 2 { out.push_byte(':') }
+        if f != file { out.push(f); file = f.clone() }
+        if n > 3 { out.push_byte(':') }
+        if k != jump { out.push(k); jump = k }
+        if n > 4 { out.push(":0") }
+        let op = o.code[i].to_u64()
+        i += if op >= 0x60 && op <= 0x7f { op - 0x5e } else { 1 }
+    }
+    out
+}

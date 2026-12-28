@@ -64,6 +64,12 @@ fn C.return_words(mut c: C, a: Ast, ts: Vec<u64>, w: Vec<u64>) fails { Err } {
     c.ir.do_op(0xf3, vec2(p, n))
 }
 fn C.entry(mut c: C, a: Ast, k: u64, paid: bool) fails { Err } {
+    let src = c.ir.src
+    c.ir.src = a.spans.lookup(if k < GETTER { 8 * k } else { 8 * (k - GETTER) + 1 }) ?? NONE
+    c.entry2(a, k, paid)?
+    c.ir.src = src
+}
+fn C.entry2(mut c: C, a: Ast, k: u64, paid: bool) fails { Err } {
     let (p, r, m) = c.cand_types(a, k)?
     if !paid && m != "payable" { c.no_value() }
     // what may change the chain runs by delegatecall only
@@ -156,6 +162,7 @@ fn C.pick_entry(mut c: C, a: Ast, es: Vec<Entry>, lo: u64, hi: u64, sel: u64, pa
 }
 fn C.start(mut c: C) { let k = c.ir.n(64); let h = c.ir.x(X.Heap); c.ir.do_op(0x52, vec2(k, h)) }
 fn C.runtime(mut c: C, a: Ast) fails { Err } {
+    c.ir.src = a.spans.lookup(8 * c.d + 4) ?? NONE
     c.start()
     let es = c.entries(a)?
     let library = a.contracts[c.d].kind == "library"
@@ -220,13 +227,18 @@ fn C.init(mut c: C, a: Ast, d: u64, v: u64) fails { Err } {
     c.locals = []
     c.creation = true
     if k.constant { c.own = CONST; let _ = c.global(a, v)?; c.own = NONE; return }
+    let src = c.ir.src
+    c.ir.src = a.spans.lookup(8 * v + 1) ?? NONE
     let x = c.e(a, k.init)?
     let l = c.global(a, v)?
     let y = if c.t.is_value(x.ty) || c.t.loc(x.ty) != 0 { x } else { c.conv(a, x, c.t.at(c.lv_type(l), LM), false)? }
     c.write(a, l, y)?
+    c.ir.src = src
 }
 /// The arguments each base's constructor gets, worked out from the most derived contract down.
 fn C.constructor(mut c: C, a: Ast, runtime: Object) fails { Err } {
+    let whole = a.spans.lookup(8 * c.d + 4) ?? NONE
+    c.ir.src = whole
     c.start()
     c.basics()
     let own = ctor_of(a, c.d)
@@ -295,8 +307,10 @@ fn C.constructor(mut c: C, a: Ast, runtime: Object) fails { Err } {
         if c.locals.len() != a.fns[k].params.len() { return c.wrong<()>("no arguments for the constructor of ${a.contracts[lin[j]].name}: it should be abstract")? }
         c.rets = []
         c.own = k
+        c.ir.src = a.spans.lookup(8 * k) ?? NONE
         c.wrapped(a, k, 0, 0)?
         c.own = NONE
+        c.ir.src = whole
     }
     let obj = c.object(c.d, false)
     let q = c.ir.n(64)

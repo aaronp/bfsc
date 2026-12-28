@@ -62,9 +62,9 @@ A good way to use it is with solc behind it: when bfsc reports an error, compile
 ## How it differs from solc
 
 - **Other bytecode, so other code hashes** and `CREATE2` addresses. Block explorers can't verify it yet. bfsc gives what they need
-  first: `metadata`, with its IPFS hash at the end of the code as solc has it, `devdoc`, `userdoc`, `storageLayout` and
-  `immutableReferences`. Source maps are missing, and then explorers have to add bfsc. There are no Swarm hashes, and an `astId`
-  isn't solc's number.
+  for that: `metadata`, with its IPFS hash at the end of the code as solc has it, `devdoc`, `userdoc`, `storageLayout`,
+  `immutableReferences` and source maps. Explorers still have to add bfsc. There are no Swarm hashes, and an `astId` isn't
+  solc's number.
 - **There is one way to compile, for Cancun and later.** An older `evmVersion` is refused. `optimizer` only goes into the metadata, and `viaIR` is ignored,
   with a warning: where Solidity leaves the order of evaluation open, bfsc follows solc without it.
 - **It refuses a few valid things**, with a message that says so: internal function pointers in storage; external ones in structs, in

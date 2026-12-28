@@ -7,7 +7,7 @@ namespace bfsc
 pub const NONE: u64 = 0xffff_ffff_ffff
 
 @derive(Copy, Eq, Show) pub enum Kind { Ident, Num, Punct, Str, Eof }
-pub struct Tok { kind: Kind, text: str, at: u64 }
+pub struct Tok { kind: Kind, text: str, at: u64, to: u64 }
 
 // The tree lives in vectors and refers by index. Positions are global: a file's base offset plus its own.
 
@@ -91,16 +91,18 @@ pub struct File { name: str, base: u64, imports: Vec<Import>, decls: Vec<(str, D
 }
 
 pub struct Ast {
-    ex: Vec<Ex>, ex_at: Vec<u64>, st: Vec<St>, st_at: Vec<u64>, tn: Vec<Tn>, tn_at: Vec<u64>
+    ex: Vec<Ex>, ex_at: Vec<u64>, ex_src: Vec<u64>, st: Vec<St>, st_at: Vec<u64>, st_src: Vec<u64>, tn: Vec<Tn>, tn_at: Vec<u64>
     vars: Vec<Var>, fns: Vec<Fn>, structs: Vec<Struct>, enums: Vec<Enum>, events: Vec<Event>, errors: Vec<Event>
     udvts: Vec<Udvt>, usings: Vec<Using>, contracts: Vec<Contract>, files: Vec<File>
     /// where the documentation comment of 8 * id + kind starts; kind 0: function, 1: variable, 2: event, 3: error, 4: contract
     docs: Map<u64, u64>
+    /// by the same numbers, the whole definition's place (a `span`)
+    spans: Map<u64, u64>
     /// remappings: context, prefix, target
     maps: Vec<(str, str, str)>
     /// filled by `link`: names per file, names per contract (inherited too, most derived first), and base order
     scopes: Vec<Map<str, Vec<Decl>>>, members: Vec<Map<str, Vec<Decl>>>, lins: Vec<Vec<u64>>
 }
 pub fn Ast.new() -> Ast {
-    Ast { ex: [], ex_at: [], st: [], st_at: [], tn: [], tn_at: [], vars: [], fns: [], structs: [], enums: [], events: [], errors: [], udvts: [], usings: [], contracts: [], files: [], docs: Map.new(), maps: [], scopes: [], members: [], lins: [] }
+    Ast { ex: [], ex_at: [], ex_src: [], st: [], st_at: [], st_src: [], tn: [], tn_at: [], vars: [], fns: [], structs: [], enums: [], events: [], errors: [], udvts: [], usings: [], contracts: [], files: [], docs: Map.new(), spans: Map.new(), maps: [], scopes: [], members: [], lins: [] }
 }
