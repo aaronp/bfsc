@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help setup build native test typecheck test-corpus test-install rebuild site site-build e2e-site bump-patch bump-minor bump-major publish
+.PHONY: help setup build native test typecheck test-corpus test-install rebuild dev site site-build e2e-site bump-patch bump-minor bump-major publish
 RUN := bun --no-env-file
 
 help:
@@ -31,7 +31,7 @@ rebuild: ## bfsc.wasm from its source on Linux, in Docker, compared byte for byt
 	docker run --rm -v "$(CURDIR):/repo:ro" -v bfsc-tools:/tools -e TOOLS=/tools ubuntu:24.04 \
 	  bash -c 'apt-get update -qq && apt-get install -yqq curl zstd ca-certificates libstdc++6 zlib1g >/dev/null && /repo/rebuild.sh'
 
-site: ## the playground on http://localhost:5180
+dev site: ## the playground on http://localhost:5180
 	$(RUN) site/build.ts --serve
 
 site-build: ## the playground, into dist/site
