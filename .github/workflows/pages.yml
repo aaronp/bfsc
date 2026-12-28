@@ -1,7 +1,7 @@
 # The playground, and install.sh beside it. One-time setup: Settings, Pages, Source: "GitHub Actions".
 name: pages
 on:
-  workflow_run: { workflows: [ci], types: [completed], branches: [main] }
+  workflow_run: { workflows: [ci], types: [completed], branches: [master] }
   workflow_dispatch:
 permissions: { contents: read, pages: write, id-token: write }
 concurrency: { group: pages, cancel-in-progress: true }
