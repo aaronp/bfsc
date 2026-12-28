@@ -28,6 +28,20 @@ contract Math {
     function bits(bytes4 a, bytes4 b, uint8 n) external pure returns (bytes4, bytes4, bytes4, bytes4, bytes4, bool) { return (a & b, a | b, a ^ b, ~a, a << n, a < b); }
     function pw(uint256 a, uint256 b) external pure returns (uint256) { return a ** b; }
     function pw8(uint8 a, uint8 b) external pure returns (uint8) { return a ** b; }
+    function pws(int256 a, uint256 b) external pure returns (int256) { return a ** b; }
+    function pws8(int8 a, uint8 b) external pure returns (int8) { return a ** b; }
+    function pwsKnown(uint256 b, uint256 k) external pure returns (int256) { k %= 7; if (k == 0) return (-2) ** b; if (k == 1) return (-1) ** b; if (k == 2) return int8(-3) ** b; if (k == 3) return int8(5) ** b; if (k == 4) return int16(-2) ** b; if (k == 5) return type(int256).min ** b; return int64(-10) ** b; }
+    function pwsLoose(int256 a, int8 c, uint256 b) external pure returns (int256, int8) { unchecked { return (a ** b, c ** b); } }
+    /// Every int8 with every exponent that matters, and the edges of int256: what each gives, or that it panics.
+    function pwsAll(uint256 part) external view returns (bytes32 h, uint256 fits) {
+        part %= 8;
+        for (uint256 i = 32 * part; i < 32 * part + 32; i++) for (uint8 b = 0; b < 10; b++) {
+            try this.pws8(int8(uint8(i)), b) returns (int8 r) { h = keccak256(abi.encode(h, r)); fits++; } catch (bytes memory e) { h = keccak256(abi.encode(h, e)); }
+        }
+        int256[8] memory s = [int256(-2), 2, -3, 3, -10, type(int256).min, type(int256).max, -(2 ** 51)];
+        for (uint256 b = 0; b < 258; b++) try this.pws(s[part], b) returns (int256 r) { h = keccak256(abi.encode(h, r)); fits++; } catch (bytes memory e) { h = keccak256(abi.encode(h, e)); }
+        for (uint256 b = 0; b < 258; b++) try this.pwsKnown(b, part) returns (int256 r) { h = keccak256(abi.encode(h, r)); fits++; } catch (bytes memory e) { h = keccak256(abi.encode(h, e)); }
+    }
     function p10(uint8 b) external pure returns (uint256, uint128) { return (10 ** b, uint128(2) ** b); }
     function casts(uint256 a) external pure returns (uint8, int8, address, bytes4, bytes32, uint160, bool) { return (uint8(a), int8(uint8(a)), address(uint160(a)), bytes4(uint32(a)), bytes32(a), uint160(a), a != 0); }
     function bcast(bytes32 a) external pure returns (bytes4, bytes1, uint256, bytes20, address) { return (bytes4(a), a[3], uint256(a), bytes20(a), address(bytes20(a))); }

@@ -64,8 +64,8 @@ A good way to use it is with solc behind it: when bfsc reports an error, compile
 - **Other bytecode, so other code hashes.** Block explorers can't verify it, `CREATE2` addresses differ, and there is no metadata.
 - **There is one way to compile, for Cancun and later.** An older `evmVersion` is refused. `optimizer` is ignored, and so is `viaIR`,
   with a warning: where Solidity leaves the order of evaluation open, bfsc follows solc without it.
-- **It refuses a few valid things**, with a message that says so: `**` on signed numbers when checked; internal function pointers in
-  storage; external ones in arrays, structs or as indexed event parameters; packed encoding of nested arrays and structs; constants over 512 bits on the way.
+- **It refuses a few valid things**, with a message that says so: internal function pointers in storage; external ones in structs, in
+  arrays in memory, or as indexed event parameters; packed encoding of nested arrays and structs; constants over 512 bits on the way.
 - **It accepts a few invalid ones**, about 2% of random mistakes that solc refuses. [BACKLOG.md](BACKLOG.md) has the list.
 - **It reports the first error in each contract**, in its own words, and no warnings.
 - Gas is within about 1% of solc's on nearly everything we measured. Code size runs from 31% smaller to 30% larger.

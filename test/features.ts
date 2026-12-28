@@ -8,7 +8,7 @@ for (const name of which.split(',')) {
   // our contract with solc's libraries, and the other way round: selectors and encodings are the same
   const pairs = a.libs ? [[a, b], [a, { ...b, libs: a.libs }], [a, { ...a, libs: b.libs }]] : [[a, b]]
   for (const [a, b] of pairs) {
-  const r = await compare(a, b, name === 'Flow' ? [3n, 7] : name === 'Security' ? ['Bond', 'BND', 5n] : [], fuzz(a.abi, n, name), { slots: 45, value: ['Flow', 'Order', 'Calls', 'Linked'].includes(name) ? 10n ** 18n : 0n })
+  const r = await compare(a, b, name === 'Flow' ? [3n, 7] : name === 'Security' ? ['Bond', 'BND', 5n] : [], [...(name === 'Math' ? Array.from({ length: 8 }, (_, i): Step => ({ fn: 'pwsAll', args: [BigInt(i)] })) : []), ...fuzz(a.abi, n, name)], { slots: 45, value: ['Flow', 'Order', 'Calls', 'Linked'].includes(name) ? 10n ** 18n : 0n })
   if (wrong(name, r)) bad++; console.log(show(name, r))
   }
 }

@@ -21,7 +21,7 @@ put({
   'node_modules/@dep/Dep.sol': 'import "./In.sol"; contract Dep is In {}', 'node_modules/@dep/In.sol': 'contract In { uint public inner; }',
   'vendor/M.sol': 'contract M { uint public m; }',
   'Bad.sol': '// héllo\ncontract Bad {\n  function f() public pure returns (uint) { return "x"; }\n}', 'Lost.sol': 'import "./gone.sol";',
-  'Limit.sol': 'contract L { function f(int a, uint b) public pure returns (int) { return a ** b; } }',
+  'Limit.sol': 'contract L { function() internal f; function g() external { f(); } }',
 })
 const map = ['-r', 'mapped/=vendor/']
 

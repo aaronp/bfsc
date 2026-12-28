@@ -174,8 +174,8 @@ each((x) => `contract A { ${x}; }`, ['uint a = 0xdeadbeefdeadbeefdeadbeefdeadbee
 
 const errs = (s: any, b: string): string[] => { try { return (JSON.parse(s.compile(std({ 'a.sol': b }))).errors ?? []).filter((e: any) => e.severity === 'error').map((e: any) => `${e.errorCode ?? e.type} ${e.message}`) } catch (e) { return ['TRAP ' + e] } }
 const only = process.argv[2]
-/** Valid, and refused here: unsupported, or (`b = b`) a storage pointer read before it points anywhere, which solc misses. */
-const todo = /external \{ a \*\* [^-]*; \}|\{ b = b; \}/
+/** Valid, and refused here: (`b = b`) a storage pointer read before it points anywhere, which solc misses. */
+const todo = /\{ b = b; \}/
 /** Accepted here on purpose: `msize` works in this compiler. */
 const known = /msize\(\)/
 let bad = 0, refused = 0

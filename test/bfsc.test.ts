@@ -19,7 +19,7 @@ test("a contract compiles to solc's output shape", () => {
 })
 test('a mistake is an error, and what it cannot do says so', () => {
   expect(compile('contract C { uint x; function f() public pure returns (uint) { return x; } }').errors[0]).toMatchObject({ severity: 'error', type: 'TypeError' })
-  expect(compile('contract C { function f(int a, uint b) public pure returns (int) { return a ** b; } }').errors[0]).toMatchObject({ severity: 'error', type: 'Unsupported' })
+  expect(compile('contract C { function() internal f; function g() external { f(); } }').errors[0]).toMatchObject({ severity: 'error', type: 'Unsupported' })
 })
 test('settings it would have to ignore are refused, or warned about', () => {
   const run = (settings: object) => JSON.parse(bfsc.compile(JSON.stringify({ language: 'Solidity', sources: { 'C.sol': { content: 'contract C {}' } }, settings })))

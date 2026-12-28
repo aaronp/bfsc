@@ -1060,12 +1060,18 @@ fn C.binary_vals(mut c: C, a: Ast, op: str, x: Val, y: Val) -> Val fails { Err }
         if op == "<<" { let v = c.ir.op2(0x1b, r.w[0], l.w[0]); return c.one(l.ty, c.cut(a, l.ty, v)?) }
         if op == ">>" { let v = c.ir.op2(if signed { 0x1d } else { 0x1c }, r.w[0], l.w[0]); return c.one(l.ty, c.cut(a, l.ty, v)?) }
         if c.unchecked { let v = c.ir.op2(0x0a, l.w[0], r.w[0]); return c.one(l.ty, c.cut(a, l.ty, v)?) }
-        let .Uint { bits } = c.ty(l.ty) else { return c.no<Val>("checked ** on a signed number")? }
-        if c.ir.lit_of(l.w[0]) is .Some(b) { if b.gt(uint.U256.ONE) {
+        let bits = match c.ty(l.ty) { .Uint { bits } => bits, .Int { bits } => bits - 1, _ => return c.wrong<Val>("$op on ${c.show(a, x.ty)}")? }
+        if c.ir.lit_of(l.w[0]) is .Some(b) {
             // a known base: only the exponent needs a check
+            let neg = signed && b.bit_len() == 256
+            let size = if neg { b.bit_not().wrapping_add(uint.U256.ONE) } else { b }
+            // 2^bits itself fits when negative. Only an odd power reaches it, `bits` being odd then
+            let max = uint.U512.from_u256(low_mask(bits)).wrapping_add(if neg { uint.U512.ONE } else { uint.U512.ZERO })
+            if neg && size == uint.U256.ONE { return c.one(l.ty, c.ir.op2(0x0a, l.w[0], r.w[0])) }
+            if size.gt(uint.U256.ONE) {
             let top: u64 = 0
             let p = uint.U512.ONE
-            while true { let n = p.checked_mul(uint.U512.from_u256(b)) ?? uint.U512.MAX; if n.bit_len() > bits { break }; p = n; top += 1 }
+            while true { let n = p.checked_mul(uint.U512.from_u256(size)) ?? uint.U512.MAX; if n.gt(max) { break }; p = n; top += 1 }
             let e = c.ir.tmp(r.w[0])
             let t = c.ir.n(top)
             let bad = c.ir.op2(0x11, e, t)
@@ -1074,7 +1080,8 @@ fn C.binary_vals(mut c: C, a: Ast, op: str, x: Val, y: Val) -> Val fails { Err }
         } }
         c.basics()
         let m = c.ir.lit(low_mask(bits))
-        return c.one(l.ty, c.ir.call("expu", vec3(l.w[0], r.w[0], m)))
+        if signed && c.need("exps") { c.yul("function exps(b, e, m) -> r { let s := slt(b, 0) if s { b := sub(0, b) } s := and(s, e) r := expu(b, e, add(m, s)) if s { r := sub(0, r) } }") }
+        return c.one(l.ty, c.ir.call(if signed { "exps" } else { "expu" }, vec3(l.w[0], r.w[0], m)))
     }
     if c.ty(x.ty) is .Udvt { .. } { if x.ty == y.ty { let f = c.operator(a, op, x.ty, 2)?; if f != NONE { let args: Vec<Val> = []; args.push(x.clone()); args.push(y.clone()); return c.internal(a, f, args)? } } }
     let t = c.common(a, x, y)?

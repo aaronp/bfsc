@@ -70,13 +70,13 @@ test('it compares with solc, and prefills a report', async () => {
   await compare(/\d% less time than solc.*Both compile it, with the same ABIs.*with its optimizer/s)
   await type('contract A { function f() public { x = 1; } }'); await status(/1 error/)
   await compare(/Both refuse it/)
-  await type('contract L { function f(int a, uint b) public pure returns (int) { return a ** b; } }'); await status(/1 error/)
+  await type('contract L { function() internal f; function g() external { f(); } }'); await status(/1 error/)
   await compare(/can’t do yet/)
   await page.context().route('https://github.com/**', (r) => r.fulfill({ body: 'issue' }))
   const [issue] = await Promise.all([page.context().waitForEvent('page'), page.getByRole('button', { name: 'Report a problem' }).click()])
   await issue.waitForURL(/issues\/new/)
   const q = new URL(issue.url()).searchParams
-  expect(q.get('source')).toContain('a ** b'); expect(q.get('version')).toStartWith('bfsc 0.'); expect(q.get('solc')).toContain('can’t do yet')
+  expect(q.get('source')).toContain('internal f'); expect(q.get('version')).toStartWith('bfsc 0.'); expect(q.get('solc')).toContain('can’t do yet')
   await issue.close()
 }, 90_000)
 test('it fits a phone, asks no other site for anything, and nothing went wrong', async () => {

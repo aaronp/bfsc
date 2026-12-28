@@ -108,7 +108,7 @@ function contract(name: string, r: ReturnType<typeof rng>): Record<string, strin
       if (isU(t) || isI(t)) {
         for (let i = 0; i < 4; i++) opts.push(() => { const op = pick(['+', '-', '*', '/', '%', '&', '|', '^']), y = e(t); return `(${typed(t)} ${op} ${/[%/]/.test(op) && !/\b[asvrpim]\w*\d/.test(y) ? `(${t}(${y}) | 1)` : y})` })
         opts.push(() => `(${typed(t)} ${pick(['<<', '>>'])} ${below(3) ? below(bits(t) + 3) : e('uint8')})`, () => `(~${typed(t)})`)
-        if (isU(t)) opts.push(() => `(${typed(t)} ** ${below(5)})`, () => `(${typed(t)} ** ${e('uint8')})`)
+        opts.push(() => `(${typed(t)} ** ${below(5)})`, () => `(${typed(t)} ** ${e('uint8')})`)
         if (isI(t)) opts.push(() => `(-${typed(t)})`)
         if (!stay) opts.push(() => { const p = place(t, true); return p ? pick([`${p}++`, `++${p}`, `${p}--`, `(${p} = ${e(t)})`, `(${p} += ${e(t)})`]) : lit(t) })
         if (t === 'uint256') opts.push(() => `uint256(keccak256(${bytes()}))`, () => `${pick(['addmod', 'mulmod'])}(${e(t)}, ${e(t)}, ${e(t)})`, () => { const a = reach().filter((v) => /\[\]$|^bytes$/.test(v.t)); return a.length ? `${pick(a).n}.length` : '4' }, () => (stay ? '9' : pick(['block.number', 'address(this).balance', 'type(uint64).max'])))
