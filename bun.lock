@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "bfsc",
+      "name": "@pritzlaff/bfsc",
       "devDependencies": {
         "@codemirror/language": "^6.10.0",
         "@codemirror/lint": "^6.9.0",

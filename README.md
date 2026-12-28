@@ -23,7 +23,7 @@ curl -fsSL https://aaronp.github.io/bfsc/install.sh | bash
 
 One program of under 2 MB in `~/.local/bin`, for macOS 15 or later and Linux (glibc 2.35 or later), on Intel and ARM. The
 [script](install.sh) checks the download's checksum and doesn't use sudo. `BFSC_VERSION=0.1.0` and `BFSC_INSTALL_DIR=dir` change
-what it installs and where. To uninstall, delete the file. With Node, `npx bfsc` does the same without installing anything.
+what it installs and where. To uninstall, delete the file. With Node, `npx @pritzlaff/bfsc` does the same without installing anything.
 
 ## Use
 
@@ -38,12 +38,12 @@ bfsc --standard-json < input.json
 Imports are found beside the file, in the working directory or in `node_modules`. Mistakes go to stderr as `file:line`, with
 exit code 1.
 
-From JavaScript, in a browser, Node or Bun (`npm install bfsc`):
+From JavaScript, in a browser, Node or Bun (`npm install @pritzlaff/bfsc`):
 
 ```ts
-import { load } from 'bfsc'
+import { load } from '@pritzlaff/bfsc'
 
-const bfsc = load(await (await fetch('/bfsc.wasm')).arrayBuffer()) // the file is `bfsc/bfsc.wasm`
+const bfsc = load(await (await fetch('/bfsc.wasm')).arrayBuffer()) // the file is `@pritzlaff/bfsc/bfsc.wasm`
 const out = JSON.parse(bfsc.compile(JSON.stringify({ language: 'Solidity', sources, settings })))
 ```
 

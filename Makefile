@@ -48,7 +48,7 @@ bump-patch bump-minor bump-major: ## the next version, committed and tagged; pus
 publish: ## LIVE: test everything and publish to npm. Run by a person, never by CI or an agent
 	@git diff --quiet && git diff --cached --quiet || { echo 'Commit or stash your changes first.'; exit 1; }
 	@v=$$($(RUN) scripts/bump.ts check) && [ "$$(git describe --tags --exact-match 2>/dev/null)" = "v$$v" ] || { echo 'HEAD is not a tagged release: make bump-patch, bump-minor or bump-major first.'; exit 1; }
-	@v=$$($(RUN) scripts/bump.ts check) && ! npm view "bfsc@$$v" version 2>/dev/null | grep -q . || { echo 'npm already has this version.'; exit 1; }
+	@v=$$($(RUN) scripts/bump.ts check) && ! npm view "@pritzlaff/bfsc@$$v" version 2>/dev/null | grep -q . || { echo 'npm already has this version.'; exit 1; }
 	$(MAKE) build native test test-corpus
 	@git diff --quiet || { echo 'The build changed bfsc.wasm: commit it and release again.'; exit 1; }
 	$(RUN) run build

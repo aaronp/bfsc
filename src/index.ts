@@ -8,7 +8,7 @@ export type Compiler = { compile(input: string): string; version(): string }
 export const version = `bfsc ${VERSION}+${WASM.slice(0, 12)}`
 
 /**
- * The compiler in `wasm` (`bfsc/bfsc.wasm`'s bytes, or a compiled module). It takes solc 0.8.38's standard
+ * The compiler in `wasm` (`@pritzlaff/bfsc/bfsc.wasm`'s bytes, or a compiled module). It takes solc 0.8.38's standard
  * JSON and answers in its shape. `compile` throws if the compiler itself crashes; the next call starts afresh.
  */
 export function load(wasm: BufferSource | WebAssembly.Module): Compiler {

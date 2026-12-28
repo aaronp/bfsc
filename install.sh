@@ -13,7 +13,7 @@ main() {
     'Darwin x86_64') target=darwin-x64 ;;
     'Linux x86_64') target=linux-x64 ;;
     'Linux aarch64' | 'Linux arm64') target=linux-arm64 ;;
-    *) fail "there is no bfsc for $(uname -s) $(uname -m). With Node: npx bfsc" ;;
+    *) fail "there is no bfsc for $(uname -s) $(uname -m). With Node: npx @pritzlaff/bfsc" ;;
   esac
   # an Intel shell on an Apple Silicon Mac
   if [ $target = darwin-x64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then target=darwin-arm64; fi
@@ -32,7 +32,7 @@ main() {
   [ -n "$want" ] && [ "$want" = "$have" ] || fail "the download's checksum is wrong: nothing was installed"
 
   tar -xzf "$work/bfsc.tar.gz" -C "$work" bfsc
-  "$work/bfsc" --version >/dev/null || fail "bfsc doesn't run on this system (it needs macOS 15, or Linux with glibc 2.35). With Node: npx bfsc"
+  "$work/bfsc" --version >/dev/null || fail "bfsc doesn't run on this system (it needs macOS 15, or Linux with glibc 2.35). With Node: npx @pritzlaff/bfsc"
   mkdir -p "$dir"
   # beside it first, then into place: never half a file, and safe while an old one runs
   cp "$work/bfsc" "$dir/.bfsc.$$" && chmod 755 "$dir/.bfsc.$$" && mv -f "$dir/.bfsc.$$" "$dir/bfsc"
