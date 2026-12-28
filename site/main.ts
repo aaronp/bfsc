@@ -110,13 +110,17 @@ $('compare').onclick = async () => {
     if (a !== answer) return // typed on since
     const theirs = parse(r.output), [m, s] = [errors.length > 0, theirs.errors.length > 0], first = theirs.errors[0]?.message
     const wrong = contracts.filter((c) => theirs.contracts.find((t) => t.name === c.name)?.abi !== c.abi).map((c) => c.name)
-    const total = (cs: Contract[]) => cs.reduce((n, c) => n + c.run.length / 2, 0).toLocaleString('en')
+    const total = (cs: Contract[]) => cs.reduce((n, c) => n + c.run.length / 2, 0), n = (x: number) => x.toLocaleString('en')
+    const less = (x: number, y: number) => { const p = Math.round((1 - x / y) * 100); return p ? `${Math.abs(p)}% ${p > 0 ? 'less' : 'more'}` : 'the same' }
+    const times = `bfsc ${a.ms.toFixed(1)} ms, solc ${r.ms.toFixed(1)} ms`, [ours, solcs] = [total(contracts), total(theirs.contracts)]
     const [verdict, good] = m && s ? ['Both refuse it.', true]
       : m ? [errors.some((e) => e.type === 'Unsupported') ? 'solc compiles this. It’s something bfsc can’t do yet.' : 'solc compiles this, and bfsc refuses it.', false]
       : s ? ['solc refuses this, and bfsc compiles it.', false]
       : wrong.length ? [`The ABIs differ: ${wrong.join(', ')}.`, false] : ['Both compile it, with the same ABIs.', true]
-    compared = `${verdict}${s ? `\nsolc says: ${first}` : ''}\n${m || s ? '' : `Runtime code: bfsc ${total(contracts)} bytes, solc ${total(theirs.contracts)}, without its optimizer.\n`}Time: bfsc ${a.ms.toFixed(1)} ms, solc ${r.ms.toFixed(1)} ms.`
-    say.textContent = compared + (good ? '\nThis doesn’t check that the code behaves the same.' : '\nPlease report it.'); say.className = good ? 'good' : 'bad'
+    compared = `${verdict}${s ? `\nsolc says: ${first}` : ''}\nTime: ${m || s ? '' : `${less(a.ms, r.ms)}. `}${times}.${m || s || !solcs ? '' : `\nCode: ${less(ours, solcs)}. bfsc ${n(ours)} bytes, solc ${n(solcs)}, with its optimizer.`}`
+    const big = document.createElement('strong')
+    if (!m && !s) big.textContent = `${less(a.ms, r.ms)} time than solc`.replace('the same time than', 'the same time as')
+    say.replaceChildren(big, `${big.textContent ? '\n' : ''}${compared}` + (good ? '\nThis doesn’t check that the code behaves the same.' : '\nPlease report it.')); say.className = good ? 'good' : 'bad'
   } catch (e) { say.textContent = `${(e as Error).message}. Try again.`; say.className = 'bad' }
   finally { button.disabled = false }
 }

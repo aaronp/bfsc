@@ -35,6 +35,7 @@ button, select { font: inherit; font-size: .9rem; padding: .3rem .7rem; color: v
 button:hover:not([aria-pressed=true]), select:hover { border-color: var(--red) }
 :focus-visible { outline: 2px solid var(--red); outline-offset: 1px }
 footer { padding: .6rem 1rem; border-top: 1px solid var(--line); color: var(--soft); font-size: .85rem } footer p { margin: .15rem 0 } code { font: .92em ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere }
+#compared strong { font-size: 1.35rem }
 #compared:not(.good, .bad) { color: var(--soft) }
 .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
 @media (max-width: 760px) { main { grid-template-columns: minmax(0, 1fr) } #editor { height: 24rem; border-right: 0 } header p { display: none } nav label { min-width: 0 } #examples { width: 100% } }

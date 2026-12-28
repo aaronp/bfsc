@@ -1,19 +1,29 @@
 # bfsc
 
-The bloody fast Solidity compiler: a small one, written in [Blood](https://blood-lang.org/). It takes solc's standard JSON and
-answers in its shape, for Solidity 0.8.38 and the Cancun EVM. **[Try it in your browser](https://aaronp.github.io/bfsc/)**.
+**The bloody fast Solidity compiler: over 80% less compile time than solc, a 97% smaller download, and code about as
+small as solc's optimizer makes.** [Try it in your browser](https://aaronp.github.io/bfsc/).
+
+| | solc 0.8.38 | bfsc | |
+|---|--:|--:|--:|
+| Compile an OpenZeppelin ERC-20 ([Token.sol](example/Token.sol)) | 48.8 ms | 7.6 ms | **84% less** (6× faster) |
+| ... with solc's optimizer on | 92.3 ms | 7.7 ms | **92% less** (12× faster) |
+| Compile 220 OpenZeppelin files | 406 ms | 74 ms | **82% less** (5× faster) |
+| ... with solc's optimizer on | 711 ms | 75 ms | **89% less** (9× faster) |
+| In a browser: compile Token.sol | 165 ms | 11.5 ms | **93% less** (14× faster) |
+| In a browser: download, compressed | 7.3 MB | 0.24 MB | **97% less** |
+| The program | 15.2 MB | 1.6 MB | **89% less** |
+| Token.sol's code, against solc without its optimizer | 8,379 bytes | 4,553 bytes | **46% less** |
+| Token.sol's code, against solc with it | 4,569 bytes | 4,553 bytes | the same |
+
+It is written in [Blood](https://blood-lang.org/), takes solc's standard JSON and answers in its shape, for Solidity 0.8.38 and the
+Cancun EVM.
 
 > **Experimental and unaudited: use solc for anything that holds value.** bfsc's code behaves as solc's does in every
 > comparison listed below, and those can't show that it always will. It isn't affiliated with the Solidity team.
 
-| | solc 0.8.38 | bfsc |
-|---|---|---|
-| Wasm, and compressed | 10.8 MB, 7.3 MB | 0.85 MB, 0.24 MB |
-| An OpenZeppelin ERC-20 ([example/Token.sol](example/Token.sol)) | 181 ms | 12.5 ms |
-| 220 OpenZeppelin files in one call | 1.5 s | 0.35 s |
-
-Both as wasm in Bun on an Apple Silicon Mac, once warmed up, asked for the ABI and bytecode, solc without its optimizer.
-`bun scripts/speed.ts` measures it on yours.
+<sub>Medians on an Apple Silicon Mac, both asked for the ABI and bytecode: the native programs, start-up included, and in Bun for
+the browser's wasm. solc's metadata isn't counted in its code. bfsc has no optimizer to turn off. Some contracts come out larger than
+solc's optimized code: [below](#how-it-differs-from-solc). Measure yours with `SOLC=<path to solc> bun scripts/speed.ts`.</sub>
 
 ## Install
 

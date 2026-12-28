@@ -67,7 +67,7 @@ test('a shared link brings the source back', async () => {
 test('it compares with solc, and prefills a report', async () => {
   const compare = async (text: RegExp) => { await page.getByRole('button', { name: 'Compare with solc' }).click(); await page.locator('#compared').filter({ hasText: text }).waitFor({ timeout: 30_000 }) }
   await example('ERC-20 token (OpenZeppelin)'); await page.locator('#contract option', { hasText: 'Token' }).waitFor({ state: 'attached' })
-  await compare(/Both compile it, with the same ABIs/)
+  await compare(/\d% less time than solc.*Both compile it, with the same ABIs.*with its optimizer/s)
   await type('contract A { function f() public { x = 1; } }'); await status(/1 error/)
   await compare(/Both refuse it/)
   await type('contract L { function f(int a, uint b) public pure returns (int) { return a ** b; } }'); await status(/1 error/)

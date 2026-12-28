@@ -1,4 +1,5 @@
-// The README's table: both compilers, same input, same process, alternating. `bun scripts/speed.ts`
+// The README's table: both compilers, same input, taking turns. The native programs (needs `make native`, and solc's as
+// SOLC=<path>), or else both as wasm. `bun scripts/speed.ts`
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { brotliCompressSync } from 'node:zlib'
@@ -21,16 +22,23 @@ function closure(roots: string[]) {
 const token = closure(['example/Token.sol'])
 // solc needs `viaIR` for P256.sol, so what imports it is left out
 const oz = closure([...new Bun.Glob('@openzeppelin/contracts/**/*.sol').scanSync({ cwd: join(root, 'node_modules') })].filter((f) => !Object.keys(closure([f])).some((x) => x.endsWith('/P256.sol'))))
-const median = (a: number[]) => a.sort((x, y) => x - y)[a.length >> 1]!.toFixed(1)
+const median = (a: number[]) => a.sort((x, y) => x - y)[a.length >> 1]!
+const program = (path: string) => ({ compile: (input: string) => Bun.spawnSync([path, '--standard-json'], { stdin: Buffer.from(input) }).stdout.toString() })
+const [ours, theirs] = process.env.SOLC ? [program(join(root, `dist/native/${process.platform}-${process.arch}/bfsc`)), program(process.env.SOLC)] : [bfsc, solc]
 for (const [name, sources, n] of [['example/Token.sol', token, 15], [`OpenZeppelin, ${Object.keys(oz).length} files`, oz, 3]] as const) {
-  const input = JSON.stringify({ language: 'Solidity', sources, settings: { outputSelection: { '*': { '*': ['abi', 'evm.bytecode.object', 'evm.deployedBytecode.object'] } } } })
-  const time = (c: { compile(i: string): string }) => {
-    const t = performance.now(), o = JSON.parse(c.compile(input)), bad = o.errors?.find((e: any) => e.severity === 'error')
-    if (bad) throw new Error(bad.formattedMessage ?? bad.message)
-    return performance.now() - t
+  for (const enabled of [false, true]) {
+    // without the metadata solc adds to each contract, so that the sizes are of code alone
+    const settings = { optimizer: { enabled }, metadata: { appendCBOR: false }, outputSelection: { '*': { '*': ['abi', 'evm.bytecode.object', 'evm.deployedBytecode.object'] } } }
+    const input = JSON.stringify({ language: 'Solidity', sources, settings })
+    const [a, b] = [ours, theirs].map((c: { compile(i: string): string }) => ({ c, ms: [] as number[], bytes: 0 })) as [any, any]
+    for (let i = 0; i <= n; i++) for (const x of [a, b]) {
+      const t = performance.now(), text = x.c.compile(input), ms = performance.now() - t, o = JSON.parse(text), bad = o.errors?.find((e: any) => e.severity === 'error')
+      if (bad) throw new Error(bad.formattedMessage ?? bad.message)
+      if (i) x.ms.push(ms) // the first is a warm-up
+      x.bytes = Object.values<any>(o.contracts).flatMap((f) => Object.values<any>(f)).reduce((sum, c) => sum + c.evm.deployedBytecode.object.length / 2, 0)
+    }
+    const [m, s] = [median(a.ms), median(b.ms)], less = (x: number, y: number) => `${Math.round((1 - x / y) * 100)}% less`
+    console.log(`${name}, solc's optimizer ${enabled ? 'on ' : 'off'}: bfsc ${m.toFixed(1)} ms, solc ${s.toFixed(1)} ms (${less(m, s)}, ${(s / m).toFixed(1)}x); code ${a.bytes}, ${b.bytes} bytes (${less(a.bytes, b.bytes)})`)
   }
-  const ours: number[] = [], theirs: number[] = [], first = [time(bfsc), time(solc)]
-  for (let i = 0; i < n; i++) { ours.push(time(bfsc)); theirs.push(time(solc)) }
-  console.log(`${name}: bfsc ${median(ours)} ms, solc ${median(theirs)} ms (median of ${n}); first call ${first.map((x) => x.toFixed(1)).join(', ')}`)
 }
 console.log(`bfsc.wasm ${wasm.length} bytes, ${brotliCompressSync(wasm).length} brotli`)
