@@ -119,5 +119,7 @@ jobs:
       - run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "bfsc $GITHUB_REF_NAME" --generate-notes \
             --notes $'Install: `curl -fsSL https://aaronp.github.io/bfsc/install.sh | bash`\n\nExperimental and unaudited: use solc for anything that holds value.\n' release/*
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          # install.sh installs the latest: the highest version, not whichever finished last
+          top=$({ echo "$GITHUB_REF_NAME"; gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName'; } | sort -V | tail -1)
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$([ "$top" = "$GITHUB_REF_NAME" ] && echo true || echo false)"
         env: { GH_TOKEN: '${{ github.token }}' }
