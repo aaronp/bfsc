@@ -61,7 +61,8 @@ fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>, mut m: Meta) -> str
         }
         if names.len() > 0 { files.push("${esc(a.files[f].name)}:{${std.text.join(names, ",")}}") }
     }
-    "{\"cborAuxdata\":${grouped(ends, true)},\"linkReferences\":{${std.text.join(files, ",")}},\"object\":\"${std.text.join(parts, "")}\"}"
+    let imms = if id % 2 == 0 { "\"immutableReferences\":${immutables(a, id / 2, o)?}," } else { "" }
+    "{\"cborAuxdata\":${grouped(ends, true)},$imms\"linkReferences\":{${std.text.join(files, ",")}},\"object\":\"${std.text.join(parts, "")}\"}"
 }
 
 /// A message that isn't about a place in the source.
@@ -177,8 +178,18 @@ pub fn compile(input: [u8]) -> str {
             while i < made.len() {
                 if made[i].0 != f { break }
                 let (_f, name, id, r) = made[i].clone()
-                let meta = if asks(sel, a.files[f].name, name, "metadata") { ",\"metadata\":${esc(m.of(a, id, b)?)}" } else { "" }
-                cs.push("${esc(name)}:{\"abi\":$r,\"evm\":{\"bytecode\":${code_json(a, b, 2 * id + 1, libs, mut m)?},\"deployedBytecode\":${code_json(a, b, 2 * id, libs, mut m)?}}$meta}")
+                let more = ""
+                for what in ["devdoc", "metadata", "storageLayout", "transientStorageLayout", "userdoc"] {
+                    if !asks(sel, a.files[f].name, name, what) { continue }
+                    let x = match what {
+                        "metadata" => esc(m.of(a, id, b)?)
+                        "devdoc" => m.said(a, id, b)?.0
+                        "userdoc" => m.said(a, id, b)?.1
+                        _ => storage_layout(a, id, what == "transientStorageLayout")?
+                    }
+                    more = "$more,\"$what\":$x"
+                }
+                cs.push("${esc(name)}:{\"abi\":$r,\"evm\":{\"bytecode\":${code_json(a, b, 2 * id + 1, libs, mut m)?},\"deployedBytecode\":${code_json(a, b, 2 * id, libs, mut m)?}}$more}")
                 i += 1
             }
             files.push("${esc(a.files[f].name)}:{${std.text.join(cs, ",")}}")

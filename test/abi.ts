@@ -21,6 +21,8 @@ for (const [g, files] of Object.entries(groups)) {
     else if (++bad < 25) console.log('ABI', f, n, '\n  solc only', x.filter((e: string) => !y.includes(e)).join(' ').slice(0, 500), '\n  ours only', y.filter((e: string) => !x.includes(e)).join(' ').slice(0, 500), x.length === y.length && [...x].sort().join() === [...y].sort().join() ? 'ORDER' : '')
     const [p, q] = [c.evm.deployedBytecode.object.length / 2, o.evm.deployedBytecode.object.length / 2]
     if (!p !== !q) console.log('code or none', f, n, p, q)
+    const [u, v] = [c, o].map((k: any) => Object.keys(k.evm.deployedBytecode.immutableReferences ?? {}).length)
+    if (u !== v) { bad++; console.log('ABI immutables', f, n, u, v) }
     size[0] += p; size[1] += q
     if (p > 6000) big.push(`${n} ${p}->${q}`)
   }

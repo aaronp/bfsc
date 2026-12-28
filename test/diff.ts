@@ -41,15 +41,49 @@ export const sameBut = (...m: string[]) => m.map((s) => {
   for (const f of Object.values<any>(x.sources)) if (f.urls) f.urls = f.urls.filter((u: string) => u.startsWith('dweb'))
   return JSON.stringify(x)
 }) as [string, string]
+/** A `storageLayout` with its nodes numbered in the order they are met, so that two compilers' can be compared. */
+export function layout(l: any): string {
+  const ids = new Map<string, number>(), types: any = {}, num = (k: string) => { if (!ids.has(k)) ids.set(k, ids.size); return ids.get(k)! }
+  const name = (t: string) => t.replace(/(t_(?:struct|enum|contract|userDefinedValueType)\([^()]*\))(\d+)/g, (_, a, id) => `${a}#${num(`type ${id}`)}`)
+  const vars = (v: any[]): any[] => v.map((x) => ({ ...x, astId: num(`var ${x.astId}`), type: type(x.type) }))
+  const type = (t: string): string => {
+    const n = name(t); if (types[n]) return n
+    const d = types[n] = { ...l.types[t] }
+    for (const k of ['base', 'key', 'value']) if (d[k]) d[k] = type(d[k])
+    if (d.members) d.members = vars(d.members)
+    return n
+  }
+  const storage = vars(l.storage)
+  return JSON.stringify([storage, types, Object.keys(l.types ?? {}).length], (_, v) => v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v)
+}
 export const std = (sources: Record<string, string>, only?: Record<string, string[]>, extra = {}) => {
-  const want = ['abi', 'evm.bytecode.object', 'evm.deployedBytecode.object']
+  const want = ['abi', 'evm.bytecode.object', 'evm.deployedBytecode.object', 'evm.deployedBytecode.immutableReferences']
   return JSON.stringify({
     language: 'Solidity', sources: Object.fromEntries(Object.entries(sources).map(([k, content]) => [k, { content }])),
     settings: { optimizer: { enabled: true, runs: 200 }, evmVersion: 'cancun', ...extra, outputSelection: only ? Object.fromEntries(Object.entries(only).map(([f, cs]) => [f, Object.fromEntries(cs.map((c) => [c, want]))])) : { '*': { '*': want } } },
   })
 }
 /** `libs`: the libraries its code calls (and those they call), by the placeholder solc and we leave for their addresses. */
-export type Art = { abi: any[]; code: `0x${string}`; run: string; libs?: Record<string, `0x${string}`> }
+export type Art = { abi: any[]; code: `0x${string}`; run: string; imms: [name: string, start: number][]; libs?: Record<string, `0x${string}`> }
+export const art = (c: any, libs?: Art['libs']): Art => ({
+  abi: c.abi, code: `0x${c.evm.bytecode.object}`, run: c.evm.deployedBytecode.object, libs,
+  imms: Object.entries<any>(c.evm.deployedBytecode.immutableReferences ?? {}).flatMap(([k, v]) => v.map((p: any) => [k, p.start])),
+})
+/** What an explorer does: is `code`, from the chain, what the compiler printed? Only the places it names for immutables (each
+ * with one value) and libraries' addresses may differ. */
+function verified(code: string, a: Art): string {
+  let x = code.slice(2); const values = new Map<string, string>()
+  if (x.length !== a.run.length) return `${x.length / 2} bytes, printed ${a.run.length / 2}`
+  for (const [k, at] of a.imms) {
+    const v = x.slice(2 * at, 2 * at + 64)
+    if ((values.get(k) ?? v) !== v) return `two values for immutable ${k}`
+    if (!/^0{64}$/.test(a.run.slice(2 * at, 2 * at + 64))) return `no room for immutable ${k} at ${at}`
+    values.set(k, v); x = x.slice(0, 2 * at) + '0'.repeat(64) + x.slice(2 * at + 64)
+  }
+  for (const m of a.run.matchAll(HOLE)) x = x.slice(0, m.index) + m[0] + x.slice(m.index + 40)
+  let i = 0; while (i < x.length && x[i] === a.run[i]) i++
+  return i === x.length ? 'verified' : `differs at ${i >> 1}`
+}
 /** The creation code of every library of a build, by its placeholder. */
 export const libraries = (contracts: any): Record<string, `0x${string}`> => Object.fromEntries(Object.entries<any>(contracts).flatMap(([f, cs]) => Object.entries<any>(cs).map(([n, c]) => [V.keccak256(V.toHex(`${f}:${n}`)).slice(2, 36), `0x${c.evm.bytecode.object}` as const])))
 const HOLE = /__\$([0-9a-f]{34})\$__/g
@@ -67,7 +101,7 @@ export function build(s: { compile(x: string): string }, sources: Record<string,
   const c = r.contracts?.[file]?.[name]
   if (bad.length || !c) throw new Error(bad.map((e: any) => e.formattedMessage).join('\n') || 'no output')
   const code = `0x${c.evm.bytecode.object}` as const
-  return { abi: c.abi, code, run: c.evm.deployedBytecode.object, ...(code.includes('__$') && { libs: libraries(JSON.parse(s.compile(std(sources))).contracts) }) }
+  return art(c, code.includes('__$') ? libraries(JSON.parse(s.compile(std(sources))).contracts) : undefined)
 }
 export type Step = { fn?: string; args?: any[]; value?: bigint; from?: number; data?: `0x${string}`; view?: boolean; warp?: number }
 /** A call to a contract deployed before the one under test: its number there, the function, the arguments. */
@@ -127,6 +161,7 @@ export async function compare(a: Art, b: Art, ctor: any[], steps: Step[], opt: {
   if (process.env.VIA) console.log(sides[0]!.called.map((c: any) => `${c.fn} ${c.s} ${c.l.length} events`).join(', '))
   const wal = sides.map((s) => V.createWalletClient({ account: me, transport: V.custom({ request: (x: any) => s.node.request(x) as any }, { retryCount: 0 }) }))
   if (sides[0]!.rc.status === '0x1' && sides[1]!.rc.status === '0x1') {
+    same('the code on chain', 'verified', verified(await sides[1]!.req('eth_getCode', [sides[1]!.addr, 'latest']), b))
     for (const st of steps) {
       const data = sides.map((s) => st.data ?? V.encodeFunctionData({ abi: s.art.abi, functionName: st.fn!, args: s.fill(st.args ?? []) } as any))
       const what = `${st.fn ?? (st as any).name ?? 'raw'} ${st.data ? st.data.slice(0, 330) : norm(st.args ?? []).slice(0, 160)}${st.value ? ` value ${st.value}` : ''}`

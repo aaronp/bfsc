@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { Glob } from 'bun'
-import { compare, libraries, ours, sameBut, show, solc, std, tree, type Art } from './diff.ts'
+import { art as shape, compare, layout, libraries, ours, sameBut, show, solc, std, tree, type Art } from './diff.ts'
 import { fuzz, rng } from './fuzz.ts'
 import { oz } from './lib.ts'
 
@@ -52,15 +52,14 @@ const parse = (s: typeof solc, input: string) => { try { return JSON.parse(s.com
 const fault = (r: any) => r.errors?.find((e: any) => e.severity === 'error')
 /** With the libraries its code calls, if any: those come from a build of everything it imports. */
 const art = (c: any, s: typeof solc, src: Record<string, string>): Art => {
-  const code = `0x${c.evm.bytecode.object}` as const
-  if (!code.includes('__$')) return { abi: c.abi, code, run: c.evm.deployedBytecode.object }
+  if (!c.evm.bytecode.object.includes('__$')) return shape(c)
   const r = parse(s, std(src)); if (fault(r)) throw new Error(`the libraries: ${fault(r).message}`)
-  return { abi: c.abi, code, run: c.evm.deployedBytecode.object, libs: libraries(r.contracts) }
+  return shape(c, libraries(r.contracts))
 }
 /** A library names its own types in its ABI, which only a wrapper can encode. */
 const named = (e: any) => /"type":"(?!tuple)[^"]*[A-Z.]/.test(JSON.stringify(e.inputs ?? []))
 /** `std`, with the metadata. */
-const input = (src: Record<string, string>, f: string, extra = {}) => { const x = JSON.parse(std(src, { [f]: ['*'] }, extra)); x.settings.outputSelection[f]['*'].push('metadata'); return JSON.stringify(x) }
+const input = (src: Record<string, string>, f: string, extra = {}) => { const x = JSON.parse(std(src, { [f]: ['*'] }, extra)); x.settings.outputSelection[f]['*'].push('metadata', 'devdoc', 'userdoc', 'storageLayout', 'transientStorageLayout'); return JSON.stringify(x) }
 /** solc's default pipeline, or its other one where that gives up; ours. */
 function both(src: Record<string, string>, f: string) {
   let a = parse(solc, input(src, f))
@@ -122,6 +121,9 @@ for (const [i, f] of files.entries()) {
   }
   for (const [name, c] of Object.entries<any>(x.contracts?.[f] ?? {})) {
     const [p, q] = sameBut(c.metadata, y.contracts[f][name].metadata)
+    const z = y.contracts[f][name]
+    for (const k of ['storageLayout', 'transientStorageLayout']) if (layout(c[k]) !== layout(z[k])) { n.wrong++; say(`DIFF ${k} ${f}:${name}\n  solc ${layout(c[k])}\n  ours ${layout(z[k])}`) }
+    if (JSON.stringify([c.devdoc, c.userdoc]) !== JSON.stringify([z.devdoc, z.userdoc])) { n.wrong++; say(`DIFF docs ${f}:${name}`) }
     if (p === q) n.metadata++
     else { n.wrong++; let i = 0; while (p[i] === q[i]) i++; say(`DIFF metadata ${f}:${name}\n  solc …${p.slice(Math.max(0, i - 60), i + 200)}\n  ours …${q.slice(Math.max(0, i - 60), i + 200)}`) }
   }

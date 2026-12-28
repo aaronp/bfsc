@@ -2,7 +2,7 @@
 // what they might: odd widths, deep mixes of types, side effects inside expressions, state that carries over.
 //   ONLY=<n> plays one contract, SHOW=<n> prints more of them, WHYS=1 counts what solc refused
 //   gen.ts <seed> [contracts, 60] [calls per function, 6]     prints the source of the first contract that differs
-import { libraries, compare, ours, solc, std, type Art } from './diff.ts'
+import { art as shape, libraries, compare, ours, solc, std, type Art } from './diff.ts'
 import { fuzz, rng } from './fuzz.ts'
 
 const [seed = '1', count = '60', calls = '6'] = process.argv.slice(2)
@@ -392,7 +392,7 @@ for (let i = 0; i < +count; i++) {
   if (x) { count1(`${x.errorCode} ${x.message.slice(0, 110)}`); if (process.env.WHY && x.message.includes(process.env.WHY)) { console.log(x.formattedMessage); process.exit(1) } if (y?.type === 'TRAP') { n.wrong++; blame(`TRAP on what solc refuses, contract ${i}`, src) } continue }
   n.taken++
   if (y) { if (y.type === 'Unsupported') { n.unsupported++; count1('unsupported: ' + y.message.slice(0, 110)) } else { n.refused++; blame(`REFUSED contract ${i}: ${y.message} @ ${(files[y.sourceLocation?.file ?? 'g.sol'] ?? '').slice(y.sourceLocation?.start ?? 0).slice(0, 160)}`, '') } continue }
-  const art = (o: any): Art => { const c = o.contracts['g.sol'].G; return { abi: c.abi, code: `0x${c.evm.bytecode.object}`, run: c.evm.deployedBytecode.object, libs: libraries(o.contracts) } }
+  const art = (o: any): Art => { const c = o.contracts['g.sol'].G; return shape(c, libraries(o.contracts)) }
   const [p, q] = [art(a), art(b)]
   if (p.run.length / 2 > 24576 || q.run.length / 2 > 24576) { n.dead++; continue }
   // twice through the functions, so that later calls meet the state earlier ones left

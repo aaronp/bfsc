@@ -1,0 +1,103 @@
+namespace bfsc
+
+// The `storageLayout` and `immutableReferences` outputs, in solc's format. An `astId` there names a node of solc's syntax tree;
+// ours are other numbers, which only say which things are the same.
+
+fn var_id(v: u64) -> u64 { 8 * v + 1 }
+fn C.rich_list(mut c: C, a: Ast, ts: Vec<u64>) -> str fails { Err } {
+    let out: Vec<str> = []
+    for t in ts { out.push(c.rich(a, t, c.t.loc(t))?) }
+    "(${std.text.join(out, ",")})"
+}
+/// solc's identifier for a type, kept in `loc` if it is a reference type.
+fn C.rich(mut c: C, a: Ast, t: u64, loc: u64) -> str fails { Err } {
+    let at = if loc == LS { "_storage" } else if loc == LC { "_calldata_ptr" } else { "_memory_ptr" }
+    match c.ty(t) {
+        .Pay => "t_address_payable"
+        .Addr => "t_address"
+        .Bytes { .. } => "t_bytes$at"
+        .Str { .. } => "t_string$at"
+        .Arr { elem, len, .. } => { let e = c.rich(a, elem, loc)?; "t_array($e)${if len == DYN { "dyn" } else { "$len" }}$at" }
+        .Struct { id, .. } => "t_struct(${a.structs[id].name})${8 * id + 5}$at"
+        .Map { k, v } => { let x = c.rich(a, k, LM)?; let y = c.rich(a, v, LS)?; "t_mapping($x,$y)" }
+        .Contract { id } => "t_contract(${a.contracts[id].name})${8 * id + 4}"
+        .Enum { id } => "t_enum(${a.enums[id].name})${8 * id + 6}"
+        .Udvt { id } => "t_userDefinedValueType(${a.udvts[id].name})${8 * id + 7}"
+        .Fe { sig } | .Fi { sig } => {
+            let s = c.t.sigs[sig].clone()
+            let p = c.rich_list(a, s.params)?
+            let r = c.rich_list(a, s.rets)?
+            "t_function_${if c.ty(t) is .Fe { .. } { "external" } else { "internal" }}_${s.mutability}${p}returns$r"
+        }
+        _ => "t_${c.canon(a, t)?}"
+    }
+}
+/// Variables with their types and places, as a list; what those types are goes into `types`.
+fn C.placed(mut c: C, a: Ast, who: str, vars: Vec<(u64, u64, u64, u64)>, mut types: Vec<(str, str)>) -> str fails { Err } {
+    let out: Vec<str> = []
+    for v in vars {
+        let ty = c.rich(a, v.1, LS)?
+        out.push("{\"astId\":${var_id(v.0)},\"contract\":$who,\"label\":${esc(a.vars[v.0].name)},\"offset\":${v.3},\"slot\":\"${v.2}\",\"type\":${esc(ty)}}")
+        c.described(a, who, v.1, LS, mut types)?
+    }
+    "[${std.text.join(out, ",")}]"
+}
+fn C.described(mut c: C, a: Ast, who: str, t: u64, loc: u64, mut types: Vec<(str, str)>) fails { Err } {
+    let key = c.rich(a, t, loc)?
+    for x in types { if x.0 == key { return } }
+    // there before its parts, which may hold it again
+    let me = types.len()
+    types.push((key, ""))
+    let out: Vec<(str, str)> = [("label", esc(c.inner(a, t)?)), ("encoding", "\"inplace\"")]
+    let size = if c.t.is_value(t) { c.bytes(a, t)? } else { 32 * c.slot_count(a, t)? }
+    out.push(("numberOfBytes", "\"$size\""))
+    match c.ty(t) {
+        .Bytes { .. } | .Str { .. } => out[1].1 = "\"bytes\""
+        .Arr { elem, len, .. } => {
+            if len == DYN { out[1].1 = "\"dynamic_array\"" }
+            out.push(("base", esc(c.rich(a, elem, loc)?)))
+            c.described(a, who, elem, loc, mut types)?
+        }
+        .Map { k, v } => {
+            out[1].1 = "\"mapping\""
+            out.push(("key", esc(c.rich(a, k, LM)?)))
+            out.push(("value", esc(c.rich(a, v, LS)?)))
+            c.described(a, who, k, LM, mut types)?
+            c.described(a, who, v, LS, mut types)?
+        }
+        .Struct { id, .. } => {
+            let m = c.members(a, id)?
+            let p = c.struct_places(a, id)?
+            let vars: Vec<(u64, u64, u64, u64)> = []
+            for i in 0..m.len() { vars.push((a.structs[id].fields[i], m[i], p[i].0, p[i].1)) }
+            out.push(("members", c.placed(a, who, vars, mut types)?))
+        }
+        _ => ()
+    }
+    types[me].1 = object(out)
+}
+pub fn storage_layout(a: Ast, d: u64, transient: bool) -> str fails { Err } {
+    let c = C.new(a, d, false)
+    c.layout(a)?
+    let vars: Vec<(u64, u64, u64, u64)> = []
+    let i = a.lins[d].len()
+    while i > 0 {
+        i -= 1
+        for v in a.contracts[a.lins[d][i]].vars {
+            if a.vars[v].transient != transient { continue }
+            if c.slots.lookup(v) is .Some(p) { vars.push((v, c.tn(a, a.vars[v].tn, a.vars[v].contract, a.vars[v].file, LS)?, p.0, p.1)) }
+        }
+    }
+    let types: Vec<(str, str)> = []
+    let storage = c.placed(a, esc("${a.files[a.contracts[d].file].name}:${a.contracts[d].name}"), vars, mut types)?
+    "{\"storage\":$storage,\"types\":${if types.len() == 0 { "null" } else { object(types) }}}"
+}
+/// Where contract `d`'s code `o` holds each immutable's value. A library's own address is one too, by the name solc has for it.
+pub fn immutables(a: Ast, d: u64, o: Object) -> str fails { Err } {
+    if o.imms.len() == 0 { return "{}" }
+    let c = C.new(a, d, false)
+    c.layout(a)?
+    let out: Vec<(str, Vec<str>)> = []
+    for m in o.imms { let v = c.imms[m.0]; group(mut out, if v == NONE { "library_deploy_address" } else { "${var_id(v)}" }, "{\"length\":32,\"start\":${m.1}}") }
+    grouped(out, true)
+}

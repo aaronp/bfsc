@@ -113,11 +113,15 @@ fn Meta.file(mut m: Meta, f: u64) -> str {
     m.files.insert(f, out.clone())
     out
 }
+/// `devdoc` and `userdoc` of contract `k`.
+fn Meta.said(m: Meta, a: Ast, k: u64, b: Built) -> (str, str) fails { Err } {
+    let (events, errors) = said(a, k, b.events.lookup(k) ?? [], b.errors.lookup(k) ?? [])?
+    m.docs.of_contract(a, k, events, errors)?
+}
 /// Contract `k`'s metadata. It must have been built, or surveyed if it is abstract.
 pub fn Meta.of(mut m: Meta, a: Ast, k: u64, b: Built) -> str fails { Err } {
     if m.done.lookup(k) is .Some(x) { return x }
-    let (events, errors) = said(a, k, b.events.lookup(k) ?? [], b.errors.lookup(k) ?? [])?
-    let (devdoc, userdoc) = m.docs.of_contract(a, k, events, errors)?
+    let (devdoc, userdoc) = m.said(a, k, b)?
     let home = a.contracts[k].file
     // the file and all it imports
     let fs = vec1(home)

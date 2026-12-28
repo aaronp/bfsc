@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import { Glob } from 'bun'
 import { files as theirs, oz } from './lib.ts'
-import { ours, solc, sameBut as both, tree } from './diff.ts'
+import { layout, ours, solc, sameBut as both, tree } from './diff.ts'
 
 const own = [...new Glob('sol/*.sol').scanSync(import.meta.dir)].sort()
 const A = `// SPDX-License-Identifier: MIT OR Apache-2.0
@@ -68,6 +68,20 @@ contract C is B {
 /// makes others
 contract D { /// a doc for new
   function make() external returns (address) { return address(new C(3)); } function code() external pure returns (bytes memory) { return type(C).runtimeCode; } }
+type U is uint64;
+enum Out { X }
+/// every kind of variable
+contract V {
+  struct S { uint128 x; mapping(address who => T[]) m; string s; S[] again; }
+  struct T { U u; Out e; I i; In n; bytes4 b; uint8[33] many; }
+  enum In { Y }
+  type W is address payable;
+  uint8 a; address payable p; S internal st; T[3][] arr; mapping(string => mapping(In => S)) mm; mapping(bytes => bytes) by;
+  bytes raw; bool ok; U u; Out e; V me; W w; int24 i; uint constant K = 1; uint immutable im = 1;
+  function(uint, string memory, uint[2][] calldata, I) external view returns (bool, bytes memory) f; function() external payable g;
+  address transient tt; uint8 transient t2; W transient t3; uint z;
+}
+contract V2 is V { uint8 mine; uint immutable other = 2; S[2] more; function get() external view returns (uint) { return other + im; } }
 library L { /// @notice of a library
   function l(I i, uint[] storage) external {} }
 `
@@ -91,7 +105,7 @@ for (const [g, src] of Object.entries(groups)) {
   if (process.argv[2] && process.argv[2] !== g) continue
   for (const metadata of g === 'own' ? [undefined, { useLiteralContent: true }, { bytecodeHash: 'none' }, { appendCBOR: false }] : [undefined]) {
     // solc needs no code for this, and ours comes with it
-    const input = JSON.stringify({ language: 'Solidity', sources: Object.fromEntries(Object.entries(src).map(([k, content]) => [k, { content }])), settings: { evmVersion: 'cancun', viaIR: !!metadata?.useLiteralContent, optimizer: { enabled: true, runs: 7 }, metadata, remappings: REMAP, outputSelection: { '*': { '*': ['metadata'] } } } })
+    const input = JSON.stringify({ language: 'Solidity', sources: Object.fromEntries(Object.entries(src).map(([k, content]) => [k, { content }])), settings: { evmVersion: 'cancun', viaIR: !!metadata?.useLiteralContent, optimizer: { enabled: true, runs: 7 }, metadata, remappings: REMAP, outputSelection: { '*': { '*': ['metadata', 'devdoc', 'userdoc', 'storageLayout', 'transientStorageLayout'] } } } })
     const [a, b] = [solc, ours].map((c) => JSON.parse(c.compile(input))) as any
     for (const r of [a, b]) for (const e of (r.errors ?? []).filter((e: any) => e.severity === 'error').slice(0, 3)) wrong(e.formattedMessage ?? e.message)
     for (const [f, cs] of Object.entries<any>(a.contracts ?? {})) for (const [n, c] of Object.entries<any>(cs)) {
@@ -100,6 +114,10 @@ for (const [g, src] of Object.entries(groups)) {
       const [x, y] = both(c.metadata, o.metadata), version = JSON.parse(o.metadata).compiler.version
       if (!/^0\.8\.38\+commit\.[0-9a-f]{8}\.bfsc\.\d+\.\d+\.\d+$/.test(version)) wrong(`version ${version}`)
       if (x !== y) { wrong(`${f}:${n}`, x, y); continue }
+      let odd = ''
+      for (const k of ['devdoc', 'userdoc']) if (JSON.stringify(c[k]) !== JSON.stringify(o[k])) odd = k
+      for (const k of ['storageLayout', 'transientStorageLayout']) if (layout(c[k]) !== layout(o[k])) odd = k
+      if (odd) { const f2 = odd.endsWith('doc') ? JSON.stringify : layout; wrong(`${odd} of ${f}:${n}`, f2(c[odd]), f2(o[odd])); continue }
       const { object: code, cborAuxdata } = o.evm.deployedBytecode, end = metadata?.appendCBOR === false ? '' : `${metadata?.bytecodeHash === 'none' ? 'a1' : `a264697066735822${ipfs(o.metadata)}`}646266736343${version.split('.').slice(-3).map((p: string) => (+p).toString(16).padStart(2, '0')).join('')}`
       const tail = end && end + (end.length / 2).toString(16).padStart(4, '0')
       const mine = cborAuxdata[`${f}:${n}`] ?? []

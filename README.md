@@ -10,7 +10,7 @@ small as solc's optimizer makes.** [Try it in your browser](https://aaronp.githu
 | Compile 220 OpenZeppelin files | 406 ms | 74 ms | **82% less** (5× faster) |
 | ... with solc's optimizer on | 711 ms | 75 ms | **89% less** (9× faster) |
 | In a browser: compile Token.sol | 165 ms | 11.5 ms | **93% less** (14× faster) |
-| In a browser: download, compressed | 7.3 MB | 0.26 MB | **96% less** |
+| In a browser: download, compressed | 7.3 MB | 0.27 MB | **96% less** |
 | The program | 15.2 MB | 1.7 MB | **89% less** |
 | Token.sol's code, against solc without its optimizer | 8,379 bytes | 4,553 bytes | **46% less** |
 | Token.sol's code, against solc with it | 4,569 bytes | 4,553 bytes | the same |
@@ -62,8 +62,9 @@ A good way to use it is with solc behind it: when bfsc reports an error, compile
 ## How it differs from solc
 
 - **Other bytecode, so other code hashes** and `CREATE2` addresses. Block explorers can't verify it yet. bfsc gives what they need
-  first: `metadata`, documentation comments included, with its IPFS hash at the end of the code as solc has it. What is missing is in
-  the [backlog](BACKLOG.md), and then explorers have to add bfsc. There are no Swarm hashes.
+  first: `metadata`, with its IPFS hash at the end of the code as solc has it, `devdoc`, `userdoc`, `storageLayout` and
+  `immutableReferences`. Source maps are missing, and then explorers have to add bfsc. There are no Swarm hashes, and an `astId`
+  isn't solc's number.
 - **There is one way to compile, for Cancun and later.** An older `evmVersion` is refused. `optimizer` only goes into the metadata, and `viaIR` is ignored,
   with a warning: where Solidity leaves the order of evaluation open, bfsc follows solc without it.
 - **It refuses a few valid things**, with a message that says so: internal function pointers in storage; external ones in structs, in
@@ -75,7 +76,8 @@ A good way to use it is with solc behind it: when bfsc reports an error, compile
 ## How it is checked
 
 Both compilers' code runs in the same EVM, called with the same random, extreme and deliberately broken inputs. Results, revert
-data, events, storage and balances must match, and so must the ABIs. That covers:
+data, events, storage and balances must match, and so must the ABIs. The code on chain must be what bfsc printed, but for immutables and
+libraries' addresses. That covers:
 
 - all of OpenZeppelin 5.6.1, and on demand Solady, Solmate, Uniswap v4 and Aave v3
 - whole scenarios: a Governor with a timelock, a vault with fees, vesting, a security token

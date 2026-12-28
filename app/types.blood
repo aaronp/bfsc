@@ -327,6 +327,7 @@ pub fn C.inner(mut c: C, a: Ast, t: u64) -> str fails { Err } {
         .Enum { id } => "enum ${scoped(a, a.enums[id].contract, a.enums[id].name)}"
         .Struct { id, .. } => "struct ${scoped(a, a.structs[id].contract, a.structs[id].name)}"
         .Udvt { id } => scoped(a, a.udvts[id].contract, a.udvts[id].name)
+        .Map { k, v } => { let x = c.inner(a, k)?; let y = c.inner(a, v)?; "mapping($x => $y)" }
         .Arr { elem, len, .. } => { let e = c.inner(a, elem)?; if len == DYN { "$e[]" } else { "$e[$len]" } }
         .Fe { sig } => {
             let s = c.t.sigs[sig].clone()

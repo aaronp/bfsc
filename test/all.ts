@@ -1,6 +1,6 @@
 // Calls every function of every deployable contract in a group, at random, on both builds. `all.ts oz 0/4 3`, or `theirs` with CONTRACTS: shard, calls per function.
 import { Glob } from 'bun'
-import { compare, show, wrong, solc, ours, tree, std, libraries, type Art } from './diff.ts'
+import { art as shape, compare, show, wrong, solc, ours, tree, std, libraries, type Art } from './diff.ts'
 import { fuzz, rng } from './fuzz.ts'
 import { files as theirs, oz } from './lib.ts'
 import { setups } from './setup.ts'
@@ -9,7 +9,7 @@ const files = g === 'oz' ? [...new Glob('@openzeppelin/contracts/**/*.sol').scan
 const src = Object.assign({}, ...files.map((f) => tree(f)))
 const [x, y] = [solc, ours].map((s) => JSON.parse(s.compile(std(src))).contracts)
 const libs = [x, y].map(libraries)
-const art = (c: any, side: number): Art => ({ abi: c.abi, code: `0x${c.evm.bytecode.object}`, run: c.evm.deployedBytecode.object, libs: libs[side] })
+const art = (c: any, side: number): Art => shape(c, libs[side])
 /** Both builds of the contract called `name`, wherever it is. */
 const find = (name: string): [Art, Art] => { for (const [f, cs] of Object.entries<any>(x)) if (cs[name]?.evm.bytecode.object) return [art(cs[name], 0), art(y[f][name], 1)]; throw new Error(`no ${name}`) }
 let i = 0, bad = 0, checks = 0, ok = 0, rev = 0, dead = 0, gas = [0, 0]

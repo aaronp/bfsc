@@ -23,7 +23,7 @@ make native        # the bfsc command as one program
 
 `app/` is the compiler: `parse` → `link` (imports, inheritance order) → `expr`, `call`, `stmt`, `contract` (Solidity to a small
 Yul-like language, `ir`), with `helpers` (runtime routines as Yul text) → `evm` (bytecode). `check` then finds the mistakes that
-don't stop a build: names, overrides, code nothing reaches. `abi`, `docs` (documentation comments), `meta` (metadata and its hash) and `root` write the output. `uint/` is a copy of Blood's
+don't stop a build: names, overrides, code nothing reaches. `abi`, `docs` (documentation comments), `meta` (metadata and its hash), `layout` (storage and immutables) and `root` write the output. `uint/` is a copy of Blood's
 package. `cmd/` is the native command, and `src/` the npm one: `test/cli.test.ts` holds them to the same behaviour.
 
 ## Fix a bug
