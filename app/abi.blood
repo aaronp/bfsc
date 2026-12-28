@@ -25,16 +25,25 @@ fn C.items(mut c: C, a: Ast, vars: Vec<u64>, contract: u64, file: u64, lib: bool
     for i in 0..ts.len() { v.push(c.item(a, a.vars[vars[i]].name, ts[i], "", lib)?) }
     std.text.join(v, ",")
 }
+/// The events and errors in contract `d`'s ABI: its own and inherited ones, then others that its code uses.
+pub fn said(a: Ast, d: u64, events: Vec<u64>, errors: Vec<u64>) -> (Vec<u64>, Vec<u64>) fails { Err } {
+    let (evs, ers): (Vec<u64>, Vec<u64>) = ([], [])
+    for b in a.lins[d] { for x in a.contracts[b].decls { match x.1 { .Error { id } => if !ers.contains(id) { ers.push(id) }, .Event { id } => if !evs.contains(id) { evs.push(id) }, _ => () } } }
+    for e in events { if !evs.contains(e) { evs.push(e) } }
+    for e in errors { if !ers.contains(e) { ers.push(e) } }
+    let c = C.new(a, d, false)
+    let seen: Set<str> = Set.new()
+    let out: Vec<u64> = []
+    // one event for each signature
+    for id in evs { let e = a.events[id]; let ts = c.var_types(a, e.params, e.contract, e.file)?; if seen.insert("${e.name}(${c.canon_list(a, ts)?})") { out.push(id) } }
+    (out, ers)
+}
 pub fn abi(a: Ast, d: u64, events: Vec<u64>, errors: Vec<u64>) -> str fails { Err } {
     let c = C.new(a, d, false)
     let out: Vec<(str, str)> = []
     let k = ctor_of(a, d)
     if k != NONE && a.contracts[d].kind != "abstract" { out.push(("0", "{\"inputs\":[${c.items(a, a.fns[k].params, d, a.fns[k].file, false)?}],\"stateMutability\":${quote(a.fns[k].mutability)},\"type\":\"constructor\"}")) }
-    let ers = errors.clone()
-    let evs = events.clone()
-    {
-        for b in a.lins[d] { for x in a.contracts[b].decls { match x.1 { .Error { id } => if !ers.contains(id) { ers.push(id) }, .Event { id } => if !evs.contains(id) { evs.push(id) }, _ => () } } }
-    }
+    let (evs, ers) = said(a, d, events, errors)?
     let seen: Set<str> = Set.new()
     for id in ers {
         let e = a.errors[id]

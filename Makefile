@@ -42,7 +42,7 @@ e2e-site: site-build ## the playground in a browser
 
 bump-patch bump-minor bump-major: ## the next version, committed and tagged; push it with its tag to release it
 	@git diff --quiet && git diff --cached --quiet || { echo 'Commit or stash your changes first.'; exit 1; }
-	@v=$$($(RUN) scripts/bump.ts $(@:bump-%=%)) && git commit -qam "Release $$v" && git tag -a "v$$v" -m "bfsc $$v" && \
+	@v=$$($(RUN) scripts/bump.ts $(@:bump-%=%)) && ./build.sh && git commit -qam "Release $$v" && git tag -a "v$$v" -m "bfsc $$v" && \
 	  echo "v$$v. git push --follow-tags makes the GitHub release; make publish puts it on npm."
 
 publish: ## LIVE: test everything and publish to npm. Run by a person, never by CI or an agent

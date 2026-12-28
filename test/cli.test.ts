@@ -40,8 +40,9 @@ test('a file and all it imports: beside it, in node_modules, remapped', () => {
   expect(r.err).toBe('')
   expect(r.out).toMatch(/^Main  \d+ bytes  src\/Main\.sol\n$/)
   expect(JSON.parse(bfsc(['src/Main.sol', ...map, '--abi']).out).map((e: any) => e.name).sort()).toEqual(['f', 'inner', 'm', 'top'])
-  // from another folder
-  expect(bfsc(['../src/Main.sol', '-r', 'mapped/=../vendor/', '--bin'], { cwd: join(dir, 'vendor') }).out).toBe(bfsc(['src/Main.sol', ...map, '--bin']).out)
+  // from another folder: the same but for the metadata's hash, which covers the files' names
+  const [here, there] = [bfsc(['src/Main.sol', ...map, '--bin']), bfsc(['../src/Main.sol', '-r', 'mapped/=../vendor/', '--bin'], { cwd: join(dir, 'vendor') })].map((r) => r.out.trim())
+  expect(there!.slice(0, -106)).toBe(here!.slice(0, -106)); expect(there!.length).toBe(here!.length)
 })
 test('one thing for one contract is just that; more has headings; -o writes files', () => {
   const bin = bfsc(['src/Top.sol', '--bin']).out

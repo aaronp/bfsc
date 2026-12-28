@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { Glob } from 'bun'
-import { compare, libraries, ours, show, solc, std, tree, type Art } from './diff.ts'
+import { compare, libraries, ours, sameBut, show, solc, std, tree, type Art } from './diff.ts'
 import { fuzz, rng } from './fuzz.ts'
 import { oz } from './lib.ts'
 
@@ -59,15 +59,17 @@ const art = (c: any, s: typeof solc, src: Record<string, string>): Art => {
 }
 /** A library names its own types in its ABI, which only a wrapper can encode. */
 const named = (e: any) => /"type":"(?!tuple)[^"]*[A-Z.]/.test(JSON.stringify(e.inputs ?? []))
+/** `std`, with the metadata. */
+const input = (src: Record<string, string>, f: string, extra = {}) => { const x = JSON.parse(std(src, { [f]: ['*'] }, extra)); x.settings.outputSelection[f]['*'].push('metadata'); return JSON.stringify(x) }
 /** solc's default pipeline, or its other one where that gives up; ours. */
 function both(src: Record<string, string>, f: string) {
-  let a = parse(solc, std(src, { [f]: ['*'] }))
-  if (/Stack too deep|old code generator/.test(fault(a)?.message ?? '')) a = parse(solc, std(src, { [f]: ['*'] }, { viaIR: true }))
-  return [a, parse(ours, std(src, { [f]: ['*'] }))]
+  let a = parse(solc, input(src, f))
+  if (/Stack too deep|old code generator/.test(fault(a)?.message ?? '')) a = parse(solc, input(src, f, { viaIR: true }))
+  return [a, parse(ours, input(src, f))]
 }
 
 const files = [...new Set(FILES[g]!.flatMap((p) => [...new Glob(p).scanSync({ cwd: dirs[g]! })]))].filter((f) => !SKIP.test(f)).sort()
-const n = { files: 0, solcOnly: 0, unsupported: 0, abis: 0, contracts: 0, functions: 0, dropped: 0, checks: 0, ok: 0, reverts: 0, wrong: 0, dead: 0, size: [0, 0], gas: [0, 0] }
+const n = { files: 0, solcOnly: 0, unsupported: 0, abis: 0, metadata: 0, contracts: 0, functions: 0, dropped: 0, checks: 0, ok: 0, reverts: 0, wrong: 0, dead: 0, size: [0, 0], gas: [0, 0] }
 const say = (s: string) => console.log(s.slice(0, 1500))
 async function run(name: string, a: Art, b: Art) {
   if (only && !name.includes(only)) return
@@ -117,6 +119,11 @@ for (const [i, f] of files.entries()) {
     if (un) n.unsupported++; else n.solcOnly++
     say(`${un ? 'unsupported' : 'REFUSED'} ${f}: ${e.message} @ ${e.sourceLocation?.file}:${src[e.sourceLocation?.file]?.slice(0, e.sourceLocation.start).split('\n').length}`)
     continue
+  }
+  for (const [name, c] of Object.entries<any>(x.contracts?.[f] ?? {})) {
+    const [p, q] = sameBut(c.metadata, y.contracts[f][name].metadata)
+    if (p === q) n.metadata++
+    else { n.wrong++; let i = 0; while (p[i] === q[i]) i++; say(`DIFF metadata ${f}:${name}\n  solc …${p.slice(Math.max(0, i - 60), i + 200)}\n  ours …${q.slice(Math.max(0, i - 60), i + 200)}`) }
   }
   for (const [name, c] of Object.entries<any>(x.contracts?.[f] ?? {})) await run(name, art(c, solc, src), art(y.contracts[f][name], ours, src))
   for (const w of wrappers(f, src)) {

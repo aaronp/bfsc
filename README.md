@@ -1,6 +1,6 @@
 # bfsc
 
-**The bloody fast Solidity compiler: over 80% less compile time than solc, a 97% smaller download, and code about as
+**The bloody fast Solidity compiler: over 80% less compile time than solc, a 96% smaller download, and code about as
 small as solc's optimizer makes.** [Try it in your browser](https://aaronp.github.io/bfsc/).
 
 | | solc 0.8.38 | bfsc | |
@@ -10,8 +10,8 @@ small as solc's optimizer makes.** [Try it in your browser](https://aaronp.githu
 | Compile 220 OpenZeppelin files | 406 ms | 74 ms | **82% less** (5× faster) |
 | ... with solc's optimizer on | 711 ms | 75 ms | **89% less** (9× faster) |
 | In a browser: compile Token.sol | 165 ms | 11.5 ms | **93% less** (14× faster) |
-| In a browser: download, compressed | 7.3 MB | 0.24 MB | **97% less** |
-| The program | 15.2 MB | 1.6 MB | **89% less** |
+| In a browser: download, compressed | 7.3 MB | 0.26 MB | **96% less** |
+| The program | 15.2 MB | 1.7 MB | **89% less** |
 | Token.sol's code, against solc without its optimizer | 8,379 bytes | 4,553 bytes | **46% less** |
 | Token.sol's code, against solc with it | 4,569 bytes | 4,553 bytes | the same |
 
@@ -22,7 +22,7 @@ Cancun EVM.
 > comparison listed below, and those can't show that it always will. It isn't affiliated with the Solidity team.
 
 <sub>Medians on an Apple Silicon Mac, both asked for the ABI and bytecode: the native programs, start-up included, and in Bun for
-the browser's wasm. solc's metadata isn't counted in its code. bfsc has no optimizer to turn off. Some contracts come out larger than
+the browser's wasm. The metadata's hash, about 50 bytes in each contract, isn't counted in the code. bfsc has no optimizer to turn off. Some contracts come out larger than
 solc's optimized code: [below](#how-it-differs-from-solc). Measure yours with `SOLC=<path to solc> bun scripts/speed.ts`.</sub>
 
 ## Install
@@ -61,8 +61,10 @@ A good way to use it is with solc behind it: when bfsc reports an error, compile
 
 ## How it differs from solc
 
-- **Other bytecode, so other code hashes.** Block explorers can't verify it, `CREATE2` addresses differ, and there is no metadata.
-- **There is one way to compile, for Cancun and later.** An older `evmVersion` is refused. `optimizer` is ignored, and so is `viaIR`,
+- **Other bytecode, so other code hashes** and `CREATE2` addresses. Block explorers can't verify it yet. bfsc gives what they need
+  first: `metadata`, documentation comments included, with its IPFS hash at the end of the code as solc has it. What is missing is in
+  the [backlog](BACKLOG.md), and then explorers have to add bfsc. There are no Swarm hashes.
+- **There is one way to compile, for Cancun and later.** An older `evmVersion` is refused. `optimizer` only goes into the metadata, and `viaIR` is ignored,
   with a warning: where Solidity leaves the order of evaluation open, bfsc follows solc without it.
 - **It refuses a few valid things**, with a message that says so: internal function pointers in storage; external ones in structs, in
   arrays in memory, or as indexed event parameters; packed encoding of nested arrays and structs; constants over 512 bits on the way.

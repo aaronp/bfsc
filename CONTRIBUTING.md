@@ -23,7 +23,7 @@ make native        # the bfsc command as one program
 
 `app/` is the compiler: `parse` → `link` (imports, inheritance order) → `expr`, `call`, `stmt`, `contract` (Solidity to a small
 Yul-like language, `ir`), with `helpers` (runtime routines as Yul text) → `evm` (bytecode). `check` then finds the mistakes that
-don't stop a build: names, overrides, code nothing reaches. `abi` and `root` write the output. `uint/` is a copy of Blood's
+don't stop a build: names, overrides, code nothing reaches. `abi`, `docs` (documentation comments), `meta` (metadata and its hash) and `root` write the output. `uint/` is a copy of Blood's
 package. `cmd/` is the native command, and `src/` the npm one: `test/cli.test.ts` holds them to the same behaviour.
 
 ## Fix a bug
@@ -54,5 +54,5 @@ gives real ones, in the shape of `test/setup.ts`. A difference there is the most
 
 ## Releases
 
-For the maintainer. `make bump-patch` (or `-minor`, `-major`) commits and tags the next version; `git push --follow-tags` has CI
+For the maintainer. `make bump-patch` (or `-minor`, `-major`) builds, commits and tags the next version (the wasm has it inside, so this needs Blood); `git push --follow-tags` has CI
 test it and make the GitHub release that `install.sh` downloads from; `make publish` puts it on npm.

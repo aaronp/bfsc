@@ -1,0 +1,273 @@
+namespace bfsc
+
+// NatSpec comments, read and inherited as solc does (its DocStringParser, DocStringAnalyser and Natspec), only when metadata is wanted.
+
+pub struct Tag { name: str, param: str, text: str }
+fn blank(b: u8) -> bool { b == ' ' || b == '\t' }
+fn space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// The words of the comment that starts at `at`: without its stars, or the slashes of each line.
+fn comment(src: str, at: u64) -> str {
+    let s: [u8] = src
+    let n = s.len()
+    let out: Vec<u8> = []
+    let i = at + 3
+    if s[at + 1] == '/' {
+        while i < n && blank(s[i]) { i += 1 }
+        while i < n {
+            if s[i] != '\n' && s[i] != '\r' { out.push(s[i]); i += 1; continue }
+            if s[i] == '\r' && i + 1 < n && s[i + 1] == '\n' { i += 1 }
+            i += 1
+            // a blank line ends it
+            while i < n && blank(s[i]) { i += 1 }
+            if !(i + 2 < n && s[i] == '/' && s[i + 1] == '/' && s[i + 2] == '/') { break }
+            if i + 3 < n && s[i + 3] == '/' { break }
+            i += 3
+            if i < n && (s[i] == '\n' || s[i] == '\r') { continue }
+            out.push('\n')
+        }
+    } else {
+        let any = false
+        while i < n && blank(s[i]) { i += 1 }
+        while i + 1 < n {
+            if s[i] == '\n' || s[i] == '\r' {
+                while i + 1 < n && space(s[i]) { i += 1 }
+                if i + 1 >= n { break }
+                if s[i] == '*' && s[i + 1] == '*' { out.push('*'); i += 1 }
+                else if s[i] == '*' && s[i + 1] != '/' {
+                    i += 1
+                    if s[i] == '\n' || s[i] == '\r' { continue }
+                    if any { out.push('\n') }
+                }
+                else if s[i] != '*' && any { out.push('\n') }
+            }
+            if s[i] == '*' && s[i + 1] == '/' { break }
+            out.push(s[i])
+            any = true
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+fn tags(doc: str) -> Vec<Tag> {
+    let s: [u8] = doc
+    let n = s.len()
+    let out: Vec<Tag> = []
+    let i: u64 = 0
+    while i < n {
+        let nl = i
+        while nl < n && s[nl] != '\n' { nl += 1 }
+        let t = i
+        while t < nl && s[t] != '@' { t += 1 }
+        let name = "notice"
+        if t < nl {
+            let e = t + 1
+            while e < n && !space(s[e]) { e += 1 }
+            name = doc[t + 1..e].clone()
+            i = std.num.min(e + 1, n)
+            // a tag alone on its line takes the next one
+            nl = i
+            while nl < n && s[nl] != '\n' { nl += 1 }
+        } else if out.len() > 0 {
+            let k = out.len() - 1
+            out[k].text = "${out[k].text}${if i < nl && !blank(s[i]) { " " } else { "" }}${doc[i..nl]}"
+            i = nl + 1
+            continue
+        } else if i > 0 { i = nl + 1; continue }
+        if name == "" && out.len() > 0 { let k = out.len() - 1; out[k].text = "${out[k].text}${if i < nl && !blank(s[i]) { " " } else { "" }}${doc[i..nl]}"; i = nl + 1; continue }
+        while i < nl && blank(s[i]) { i += 1 }
+        let param = ""
+        if name == "param" {
+            let e = i
+            while e < nl && is_word(s[e]) { e += 1 }
+            param = doc[i..e].clone()
+            i = e
+            while i < nl && blank(s[i]) { i += 1 }
+            if i >= nl { break }
+        }
+        out.push(Tag { name, param, text: doc[i..nl].clone() })
+        i = nl + 1
+    }
+    out
+}
+fn all(ts: Vec<Tag>, name: str) -> str { let s = ""; for t in ts { if t.name == name { s = "$s${t.text}" } }; s }
+/// `"key":value` pairs as an object, in the order of the keys.
+pub fn object(move v: Vec<(str, str)>) -> str {
+    v.sort_by_key { x => x.0.clone() }
+    let out: Vec<str> = []
+    for x in v { out.push("${esc(x.0)}:${x.1}") }
+    "{${std.text.join(out, ",")}}"
+}
+/// What `@dev`, `@author`, `@param` and custom tags say.
+fn dev(ts: Vec<Tag>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let params: Vec<(str, str)> = []
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if t.name == "param" { params.push((t.param.clone(), esc(t.text))) }
+        if !t.name.starts_with("custom") { continue }
+        let first = true
+        for j in 0..i { if ts[j].name == t.name { first = false } }
+        if first { out.push((t.name.clone(), esc(all(ts, t.name)))) }
+    }
+    let (d, w) = (all(ts, "dev"), all(ts, "author"))
+    if d != "" { out.push(("details", esc(d))) }
+    if w != "" { out.push(("author", esc(w))) }
+    if params.len() > 0 { out.push(("params", object(params))) }
+    out
+}
+/// Where a text's first word ends.
+fn word_end(s: str) -> u64 { let i: u64 = 0; while i < s.len() && !blank(s.byte(i)) { i += 1 }; i }
+fn after_word(s: str) -> str { let i = word_end(s); if i < s.len() { s[i + 1..].clone() } else { s.clone() } }
+/// What `@return` says, by the names of the results.
+fn returned(ts: Vec<Tag>, names: Vec<str>) -> str {
+    let out: Vec<(str, str)> = []
+    let n: u64 = 0
+    for t in ts { if t.name == "return" && n < names.len() {
+        out.push(if names[n] == "" { ("_$n", esc(t.text)) } else { (names[n].clone(), esc(after_word(t.text))) })
+        n += 1
+    } }
+    if out.len() == 0 { "" } else { object(out) }
+}
+
+/// texts: every file's source. ds: who overrides whom.
+pub struct Docs { texts: Vec<str>, ds: Defs }
+fn Docs.own(d: Docs, a: Ast, kind: u64, id: u64, file: u64) -> Vec<Tag> {
+    match a.docs.lookup(8 * id + kind) { .Some(at) => tags(comment(d.texts[file], at - a.files[file].base)), .None => [] }
+}
+fn C.result_names(mut c: C, a: Ast, k: u64) -> Vec<str> fails { Err } {
+    if k >= GETTER { if a.vars[k - GETTER].vis != "public" { return [] }; return c.getter_names(a, k - GETTER)?.1 }
+    let v: Vec<str> = []
+    for r in a.fns[k].rets { v.push(a.vars[r].name.clone()) }
+    v
+}
+/// The definition in contract `to` that `k` overrides, however far up.
+fn Docs.base(d: Docs, a: Ast, sig: str, k: u64, to: u64) -> u64 {
+    let up: Vec<u64> = []
+    d.ds.above(home(a, k), sig, mut up)
+    for s in up { if home(a, s) == to { return s }; let x = d.base(a, sig, s, to); if x != NONE { return x } }
+    NONE
+}
+/// The tags of a function or state variable, with those it takes from what it overrides.
+fn Docs.of(d: Docs, mut c: C, a: Ast, k: u64) -> Vec<Tag> fails { Err } {
+    let v = k >= GETTER
+    let out = if v { d.own(a, 1, k - GETTER, a.vars[k - GETTER].file) } else { d.own(a, 0, k, a.fns[k].file) }
+    if v { if a.vars[k - GETTER].vis != "public" { return out } }
+    let me = home(a, k)
+    let from: u64 = NONE
+    // as `check` wrote it: its keys hold its own numbers for types
+    let sig = ""
+    for s in d.ds.own[me].keys() { if d.ds.own[me].lookup_str(s) is .Some(x) { if x == k { sig = s.clone() } } }
+    let named = all(out, "inheritdoc")
+    if named != "" {
+        let x = a.find_path(std.text.trim(named).split("."), me, a.contracts[me].file)
+        if x.len() == 1 { if x[0] is .Contract { id } { from = d.base(a, sig, k, id) } }
+    } else if out.len() == 0 {
+        let up: Vec<u64> = []
+        d.ds.above(me, sig, mut up)
+        if up.len() == 1 {
+            from = up[0]
+            if !v && from < GETTER {
+                let (p, q) = (a.fns[k].params.clone(), a.fns[from].params.clone())
+                for i in 0..p.len() { if a.vars[p[i]].name != a.vars[q[i]].name { from = NONE; break } }
+            }
+        }
+    }
+    if from == NONE { return out }
+    let has = out.clone()
+    let names = c.result_names(a, k)?
+    let theirs = c.result_names(a, from)?
+    let n: u64 = 0
+    for t in d.of(mut c, a, from)? {
+        if t.name == "inheritdoc" || t.name.starts_with("custom") { continue }
+        let there = false
+        for h in has { if h.name == t.name { there = true } }
+        if there { continue }
+        let text = t.text.clone()
+        if t.name == "return" {
+            if n < names.len() { if text[..word_end(text)] != names[n] {
+                let bare = if n < theirs.len() { theirs[n] == "" } else { false }
+                text = "${if names[n] == "" { "" } else { "${names[n]} " }}${if bare { text.clone() } else { after_word(text) }}"
+            } }
+            n += 1
+        }
+        out.push(Tag { name: t.name.clone(), param: t.param.clone(), text })
+    }
+    out
+}
+/// `devdoc` and `userdoc` of contract `k`.
+pub fn Docs.of_contract(d: Docs, a: Ast, k: u64, events: Vec<u64>, errors: Vec<u64>) -> (str, str) fails { Err } {
+    let c = C.new(a, k, false)
+    let ct = a.contracts[k]
+    let ts = d.own(a, 4, k, ct.file)
+    let out: Vec<(str, str)> = [("kind", "\"dev\""), ("version", "1")]
+    let user: Vec<(str, str)> = [("kind", "\"user\""), ("version", "1")]
+    for x in dev(ts) { if x.0 != "params" { out.push((x.0.clone(), x.1.clone())) } }
+    if all(ts, "title") != "" { out.push(("title", esc(all(ts, "title")))) }
+    if all(ts, "notice") != "" { user.push(("notice", esc(all(ts, "notice")))) }
+
+    let (dm, um): (Vec<(str, str)>, Vec<(str, str)>) = ([], [])
+    let f = ctor_of(a, k)
+    if f != NONE { if a.fns[f].contract == k {
+        let t = d.own(a, 0, f, a.fns[f].file)
+        let x = dev(t)
+        if x.len() > 0 { dm.push(("constructor", object(x))) }
+        if all(t, "notice") != "" { um.push(("constructor", "{\"notice\":${esc(all(t, "notice"))}}")) }
+    } }
+    for e in c.entries(a)? {
+        let t = d.of(mut c, a, e.k)?
+        if e.k < GETTER {
+            let x = dev(t)
+            let names = c.result_names(a, e.k)?
+            let r = returned(t, names)
+            if r != "" { x.push(("returns", r)) }
+            if x.len() > 0 { dm.push((e.sig.clone(), object(x))) }
+        }
+        if all(t, "notice") != "" { um.push((e.sig.clone(), "{\"notice\":${esc(all(t, "notice"))}}")) }
+    }
+    out.push(("methods", object(dm)))
+    user.push(("methods", object(um)))
+
+    let vars: Vec<(str, str)> = []
+    for v in ct.vars {
+        let t = d.of(mut c, a, GETTER + v)?
+        let x = dev(t)
+        let count: u64 = 0
+        for y in t { if y.name == "return" { count += 1 } }
+        if count == 1 && all(t, "return") != "" { x.push(("return", esc(all(t, "return")))) }
+        let names = c.result_names(a, GETTER + v)?
+        let r = returned(t, names)
+        if r != "" { x.push(("returns", r)) }
+        if x.len() > 0 { vars.push((a.vars[v].name.clone(), object(x))) }
+    }
+    if vars.len() > 0 { out.push(("stateVariables", object(vars))) }
+
+    for kind in [2u64, 3] {
+        let (dd, uu): (Vec<(str, Vec<str>)>, Vec<(str, Vec<str>)>) = ([], [])
+        for id in if kind == 2 { events.clone() } else { errors.clone() } {
+            let e = if kind == 2 { a.events[id] } else { a.errors[id] }
+            let t = d.own(a, kind, id, e.file)
+            let types = c.var_types(a, e.params, e.contract, e.file)?
+            let sig = "${e.name}(${c.canon_list(a, types)?})"
+            let x = dev(t)
+            if x.len() > 0 { group(mut dd, sig, object(x)) }
+            if all(t, "notice") != "" { group(mut uu, sig, "{\"notice\":${esc(all(t, "notice"))}}") }
+        }
+        let name = if kind == 2 { "events" } else { "errors" }
+        if dd.len() > 0 { out.push((name.clone(), grouped(dd, kind == 3))) }
+        if uu.len() > 0 { user.push((name, grouped(uu, kind == 3))) }
+    }
+    (object(out), object(user))
+}
+fn group(mut v: Vec<(str, Vec<str>)>, sig: str, x: str) {
+    for i in 0..v.len() { if v[i].0 == sig { v[i].1.push(x.clone()); return } }
+    let l: Vec<str> = []
+    l.push(x.clone())
+    v.push((sig.clone(), l))
+}
+/// Errors with one signature may come from several places, so those are lists. An event has one place.
+fn grouped(v: Vec<(str, Vec<str>)>, lists: bool) -> str {
+    let out: Vec<(str, str)> = []
+    for x in v { out.push((x.0.clone(), if lists { "[${std.text.join(x.1, ",")}]" } else { x.1[0].clone() })) }
+    object(out)
+}

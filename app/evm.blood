@@ -3,9 +3,9 @@ namespace bfsc
 // Code generation. A variable has a stack slot; if DUP or SWAP can't reach it, the function is generated again with
 // that variable in memory instead, at a fixed address in a frame below the heap.
 
-/// links: which library's address goes where
-pub struct Object { code: Vec<u8>, imms: Vec<(u64, u64)>, links: Vec<(u64, u64)> }
-pub fn Object.none() -> Object { Object { code: [], imms: [], links: [] } }
+/// links: which library's address goes where. tails: where the metadata's hash of which contract goes.
+pub struct Object { code: Vec<u8>, imms: Vec<(u64, u64)>, links: Vec<(u64, u64)>, tails: Vec<(u64, u64)> }
+pub fn Object.none() -> Object { Object { code: [], imms: [], links: [], tails: [] } }
 
 struct Gen {
     code: Vec<u8>, labels: Vec<u64>, fixes: Vec<(u64, u64)>, h: u64
@@ -413,7 +413,8 @@ fn frame(f: u64, callers: Vec<Vec<u64>>, sizes: Vec<u64>, mut at: Vec<u64>, mut 
 }
 
 /// `main` is the entry function. `reserved` words below the frames hold immutables while constructing.
-pub fn emit(ir: Ir, main: u64, reserved: u64, data: Vec<Object>) -> Object fails { Err } {
+/// tail: a contract, and how many bytes to leave at the end for the hash of its metadata
+pub fn emit(ir: Ir, main: u64, reserved: u64, data: Vec<Object>, tail: (u64, u64)) -> Object fails { Err } {
     if ir.bug != "" { fail Err { msg: "internal: ${ir.bug}", at: 0, sure: false } }
     let nf = ir.fns.len()
     let uses: Vec<u64> = Vec.filled(nf, 0)
@@ -497,8 +498,10 @@ pub fn emit(ir: Ir, main: u64, reserved: u64, data: Vec<Object>) -> Object fails
             g.code[p + 1] = (to % 256).to_u8()
         }
         let starts: Vec<u64> = []
-        if data.len() > 0 { g.op(0xfe) }
-        for d in data { for l in d.links { g.links.push((l.0, g.code.len() + l.1)) }; starts.push(g.code.len()); g.code.push_bytes(d.code) }
+        let tails: Vec<(u64, u64)> = []
+        if data.len() > 0 || tail.1 > 0 { g.op(0xfe) }
+        for d in data { for l in d.links { g.links.push((l.0, g.code.len() + l.1)) }; for l in d.tails { tails.push((l.0, g.code.len() + l.1)) }; starts.push(g.code.len()); g.code.push_bytes(d.code) }
+        if tail.1 > 0 { tails.push((tail.0, g.code.len())); for _i in 0..tail.1 { g.code.push(0) } }
         if g.code.len() > 65535 { fail Err { msg: "code over 65535 bytes", at: 0, sure: false } }
         for i in 0..g.data.len() {
             let (p, k) = g.data[i]
@@ -507,7 +510,7 @@ pub fn emit(ir: Ir, main: u64, reserved: u64, data: Vec<Object>) -> Object fails
             g.code[p + 1] = (v % 256).to_u8()
         }
         let Gen { code, imms, links, .. } = move g
-        return Object { code, imms, links }
+        return Object { code, imms, links, tails }
     }
     Object.none()
 }

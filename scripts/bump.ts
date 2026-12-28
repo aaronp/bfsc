@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-const PLACES: [file: string, at: RegExp][] = [['package.json', /("version": ")([^"]+)/], ['src/version.ts', /(VERSION = ')([^']+)/], ['cmd/main.blood', /(VERSION: str = ")([^"]+)/]]
+const PLACES: [file: string, at: RegExp][] = [['package.json', /("version": ")([^"]+)/], ['src/version.ts', /(VERSION = ')([^']+)/], ['app/version.blood', /(VERSION: str = ")([^"]+)/]]
 const path = (f: string) => join(import.meta.dir, '..', f)
 const now = PLACES.map(([f, at]) => readFileSync(path(f), 'utf8').match(at)![2]!)
 if (new Set(now).size > 1) { console.error(`the versions disagree: ${PLACES.map(([f], i) => `${f} ${now[i]}`).join(', ')}`); process.exit(1) }

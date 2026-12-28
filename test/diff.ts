@@ -35,6 +35,12 @@ export function tree(entry: string, text?: string, read = local): Record<string,
   visit(entry, text)
   return out
 }
+/** Two `metadata` outputs, without what must differ: the compiler's name, solc's pipeline (`both` in corpus.ts), Swarm hashes. */
+export const sameBut = (...m: string[]) => m.map((s) => {
+  const x = JSON.parse(s); delete x.compiler; delete x.settings.viaIR
+  for (const f of Object.values<any>(x.sources)) if (f.urls) f.urls = f.urls.filter((u: string) => u.startsWith('dweb'))
+  return JSON.stringify(x)
+}) as [string, string]
 export const std = (sources: Record<string, string>, only?: Record<string, string[]>, extra = {}) => {
   const want = ['abi', 'evm.bytecode.object', 'evm.deployedBytecode.object']
   return JSON.stringify({

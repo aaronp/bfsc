@@ -1,0 +1,160 @@
+namespace bfsc
+
+// Contract metadata, and the hash of it at the end of the code: how someone who has the source shows that a contract came
+// from it. In solc's format, with this compiler's name and version: https://docs.soliditylang.org/en/latest/metadata.html
+
+/// `settings` as they go into the metadata. hash: "ipfs" or "none".
+pub struct Asked { cbor: bool, hash: str, literal: bool, evm: str, optimizer: bool, runs: u64, ir: bool }
+pub fn Asked.new() -> Asked { Asked { cbor: true, hash: "ipfs", literal: false, evm: "cancun", optimizer: false, runs: 200, ir: false } }
+/// How many bytes the runtime code ends with.
+pub fn Asked.tail(q: Asked) -> u64 { if !q.cbor { 0 } else if q.hash == "none" { 12 } else { 53 } }
+
+// ── IPFS ─────────────────────────────────────────────────────────────────────
+
+fn varint(mut v: Vec<u8>, n: u64) { let x = n; while x > 127 { v.push((x % 128 + 128).to_u8()); x /= 128 }; v.push(x.to_u8()) }
+/// A block's hash, the length of the content under it, and the length of the blocks.
+struct Chunk { hash: Vec<u8>, size: u64, whole: u64 }
+fn Chunk.of(node: Vec<u8>, size: u64, under: u64) -> Chunk {
+    let hash: Vec<u8> = [0x12, 0x20]
+    hash.push_bytes(std.crypto.sha256(node))
+    Chunk { hash, size, whole: under + node.len() }
+}
+/// The hash `ipfs add` gives a file: a tree over pieces of 256 KiB.
+fn ipfs(data: [u8]) -> Vec<u8> {
+    let row: Vec<Chunk> = []
+    let at: u64 = 0
+    while at < data.len() || row.len() == 0 {
+        let to = std.num.min(at + 262144, data.len())
+        let file: Vec<u8> = [0x08, 0x02]
+        if to > at { file.push(0x12); varint(mut file, to - at); file.push_bytes(data[at..to]) }
+        file.push(0x18)
+        varint(mut file, to - at)
+        let node: Vec<u8> = [0x0a]
+        varint(mut node, file.len())
+        node.push_bytes(file)
+        row.push(Chunk.of(node, to - at, 0))
+        at = to
+    }
+    while row.len() > 1 {
+        let up: Vec<Chunk> = []
+        let i: u64 = 0
+        while i < row.len() {
+            let to = std.num.min(i + 174, row.len())
+            let node: Vec<u8> = []
+            let sizes: Vec<u8> = []
+            let (size, under): (u64, u64) = (0, 0)
+            for k in i..to {
+                let link: Vec<u8> = [0x0a, 0x22]
+                link.push_bytes(row[k].hash)
+                for b in [0x12u8, 0x00, 0x18] { link.push(b) }
+                varint(mut link, row[k].whole)
+                node.push(0x12)
+                varint(mut node, link.len())
+                node.push_bytes(link)
+                sizes.push(0x20)
+                varint(mut sizes, row[k].size)
+                size += row[k].size
+                under += row[k].whole
+            }
+            let file: Vec<u8> = [0x08, 0x02, 0x18]
+            varint(mut file, size)
+            file.push_bytes(sizes)
+            node.push(0x0a)
+            varint(mut node, file.len())
+            node.push_bytes(file)
+            up.push(Chunk.of(node, size, under))
+            i = to
+        }
+        row = up
+    }
+    row[0].hash.clone()
+}
+fn base58(b: Vec<u8>) -> str {
+    let alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    // least first. A hash starts with 0x12, so there are no zeros to keep
+    let digits: Vec<u64> = []
+    for x in b {
+        let carry = x.to_u64()
+        for i in 0..digits.len() { let n = digits[i] * 256 + carry; digits[i] = n % 58; carry = n / 58 }
+        while carry > 0 { digits.push(carry % 58); carry /= 58 }
+    }
+    let out: Vec<u8> = []
+    let i = digits.len()
+    while i > 0 { i -= 1; out.push(alphabet.byte(digits[i])) }
+    std.text.from_utf8_lossy(out)
+}
+
+// ── the metadata ─────────────────────────────────────────────────────────────
+
+/// The licence a file names, if it names one.
+/// ponytail: it looks at the whole file. solc leaves out what is inside contracts, which matters if one has that text in a string
+fn license(src: str) -> str {
+    let mark = "SPDX-License-Identifier:"
+    let at = src.find(mark) catch { _ => return "" }
+    let more = std.text.find_from(src, mark, at + 1) catch { _ => NONE }
+    if more != NONE { return "" }
+    let i = at + mark.len()
+    let to = i
+    while to < src.len() && src.byte(to) != '\n' && src.byte(to) != '\r' && !(src.byte(to) == '*' && to + 1 < src.len() && src.byte(to + 1) == '/') { to += 1 }
+    let s = std.text.trim(src[i..to])
+    for j in 0..s.len() { let b = s.byte(j); if !(is_word(b) && b != '_' && b != '$' || b == ' ' || b == '(' || b == ')' || b == '+' || b == '.' || b == '-') { return "" } }
+    s
+}
+/// libs: "file:Name" to 40 hex digits. files, done: each file's entry and each contract's metadata, once made.
+pub struct Meta { docs: Docs, asked: Asked, libs: Map<str, str>, files: Map<u64, str>, done: Map<u64, str> }
+fn Meta.file(mut m: Meta, f: u64) -> str {
+    if m.files.lookup(f) is .Some(x) { return x }
+    let src: str = m.docs.texts[f]
+    let v: Vec<(str, str)> = [("keccak256", "\"0x${std.text.to_hex(std.crypto.keccak256(std.bytes.of_str(src)).to_vec())}\"")]
+    if license(src) != "" { v.push(("license", esc(license(src)))) }
+    // solc adds the file's Swarm hash too
+    if m.asked.literal { v.push(("content", esc(src))) } else { v.push(("urls", "[\"dweb:/ipfs/${base58(ipfs(src))}\"]")) }
+    let out = object(v)
+    m.files.insert(f, out.clone())
+    out
+}
+/// Contract `k`'s metadata. It must have been built, or surveyed if it is abstract.
+pub fn Meta.of(mut m: Meta, a: Ast, k: u64, b: Built) -> str fails { Err } {
+    if m.done.lookup(k) is .Some(x) { return x }
+    let (events, errors) = said(a, k, b.events.lookup(k) ?? [], b.errors.lookup(k) ?? [])?
+    let (devdoc, userdoc) = m.docs.of_contract(a, k, events, errors)?
+    let home = a.contracts[k].file
+    // the file and all it imports
+    let fs = vec1(home)
+    let i: u64 = 0
+    while i < fs.len() { for x in a.files[fs[i]].imports { let to = a.imported(a.files[fs[i]].name, x.path); if to != NONE && !fs.contains(to) { fs.push(to) } }; i += 1 }
+    let sources: Vec<(str, str)> = []
+    for f in fs { sources.push((a.files[f].name.clone(), m.file(f))) }
+    let libs: Vec<(str, str)> = []
+    for l in m.libs.keys() { libs.push((l.clone(), "\"0x${m.libs.lookup_str(l) ?? ""}\"")) }
+    let q = m.asked.clone()
+    let how: Vec<(str, str)> = [("bytecodeHash", "\"${q.hash}\"")]
+    if !q.cbor { how.push(("appendCBOR", "false")) }
+    if q.literal { how.push(("useLiteralContent", "true")) }
+    let maps: Vec<str> = []
+    for x in a.maps { let s = esc("${x.0}:${x.1}=${x.2}"); if !maps.contains(s) { maps.push(s) } }
+    maps.sort()
+    let settings: Vec<(str, str)> = [
+        ("compilationTarget", "{${esc(a.files[home].name)}:${esc(a.contracts[k].name)}}"), ("evmVersion", esc(q.evm)), ("libraries", object(libs))
+        ("metadata", object(how)), ("optimizer", "{\"enabled\":${q.optimizer},\"runs\":${q.runs}}"), ("remappings", "[${std.text.join(maps, ",")}]")
+    ]
+    if q.ir { settings.push(("viaIR", "true")) }
+    let abi = abi(a, k, b.events.lookup(k) ?? [], b.errors.lookup(k) ?? [])?
+    let out = "{\"compiler\":{\"name\":\"bfsc\",\"version\":\"${long_version()}\"},\"language\":\"Solidity\",\"output\":{\"abi\":$abi,\"devdoc\":$devdoc,\"userdoc\":$userdoc},\"settings\":${object(settings)},\"sources\":${object(sources)},\"version\":1}"
+    m.done.insert(k, out.clone())
+    out
+}
+/// The end of contract `k`'s code: CBOR, and its length in two bytes.
+pub fn Meta.cbor(mut m: Meta, a: Ast, k: u64, b: Built) -> Vec<u8> fails { Err } {
+    let v: Vec<u8> = []
+    if m.asked.hash == "none" { v.push(0xa1) } else {
+        for x in [0xa2u8, 0x64, 'i', 'p', 'f', 's', 0x58, 0x22] { v.push(x) }
+        v.push_bytes(ipfs(m.of(a, k, b)?))
+    }
+    for x in [0x64u8, 'b', 'f', 's', 'c', 0x43] { v.push(x) }
+    for p in VERSION.split(".") { v.push((std.num.parse_u64(p) ?? 0).to_u8()) }
+    let n = v.len()
+    v.push(0)
+    v.push(n.to_u8())
+    v
+}

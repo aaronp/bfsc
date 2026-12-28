@@ -1,0 +1,7 @@
+namespace bfsc
+
+// Written by build.sh. BUILD: the first digits of the hash of this folder's other files, in the place where solc has its commit.
+pub const VERSION: str = "0.1.2"
+const BUILD: str = "0c4f80e2"
+/// solc's version, then ours: explorers read the names of other compilers this way.
+pub fn long_version() -> str { "0.8.38+commit.$BUILD.bfsc.$VERSION" }

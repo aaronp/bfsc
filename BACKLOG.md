@@ -12,9 +12,9 @@ when a check in `test/` would catch it coming back. *Good first* ones are small 
 ## P1: reach
 
 1. **Block explorers.** They verify a contract by compiling it again, so they need to run bfsc, and Sourcify and Blockscout
-   already do that for [Solar](https://github.com/paradigmxyz/solar), another compiler that isn't solc. Needed here, going by
-   Sourcify's `SolarCompilation.ts`: a version like `0.8.38+commit.<8 digits>.bfsc.0.1.2`, the `metadata` output with its hash at the end
-   of the code, `cborAuxdata`, `immutableReferences`, `storageLayout`, source maps. Then a pull request to each. Etherscan decides for itself.
+   already do that for [Solar](https://github.com/paradigmxyz/solar), another compiler that isn't solc. The `metadata`, its hash and
+   `cborAuxdata` are there. Still needed, going by Sourcify's `SolarCompilation.ts`: `immutableReferences`, `storageLayout`, `devdoc` and
+   `userdoc` as outputs of their own, source maps. Then a pull request to each. Etherscan decides for itself.
 2. **Function pointers**: internal ones in storage, external ones in structs, memory arrays and events; packed encoding of nested arrays and structs.
 3. **Every error, with solc's codes and lines.** Today it reports the first per contract. Then warnings.
 4. **Speed of the checks** for unreachable code: `example/Token.sol` takes about half as long again as before they were added.
@@ -26,7 +26,8 @@ when a check in `test/` would catch it coming back. *Good first* ones are small 
    - a calldata pointer assigned in only one branch of an assembly block, or read there before it is assigned
    - a function named like its contract; `if (x) uint y = 1;`; `address payable` in odd places
    - a function's name where a type belongs, in code nothing calls; a `using` operator whose function returns the wrong type
-   - `@inheritdoc` and `@param` naming the wrong thing
+   - documentation: unknown tags, and `@inheritdoc`, `@param` and `@return` naming the wrong thing
+   - unknown keys in the input's settings
    - names in assembly that shadow others; overloads that only clash once ABI-encoded; `abi.encode` of a function in
      code nothing calls; a pointer left unassigned after a call that might always revert
 2. **Programs refused that solc accepts:** a parameter or function with the same name as an imported library or a type.

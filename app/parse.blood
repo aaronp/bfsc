@@ -54,7 +54,7 @@ fn read_quoted(s: [u8], start: u64, base: u64, hex: bool, mut out: Vec<u8>) -> u
     i
 }
 
-pub struct Lexed { toks: Vec<Tok>, strs: Vec<Vec<u8>> }
+pub struct Lexed { toks: Vec<Tok>, strs: Vec<Vec<u8>>, docs: Map<u64, u64> }
 
 /// Str tokens hold an index into `strs`, prefixed `h` for hex literals and `s` for text.
 pub fn lex(src: str, base: u64) -> Lexed fails { Err } {
@@ -63,13 +63,24 @@ pub fn lex(src: str, base: u64) -> Lexed fails { Err } {
     let strs: Vec<Vec<u8>> = []
     let n = s.len()
     let i: u64 = 0
+    // the documentation comment before the next token, and where another `///` line would continue it
+    let docs: Map<u64, u64> = Map.new()
+    let doc = NONE
+    let next = NONE
     while i < n {
         let c = s[i]
         let d: u8 = if i + 1 < n { s[i + 1] } else { 0 }
+        let before = toks.len()
         if c == ' ' || c == '\n' || c == '\t' || c == '\r' { i += 1 }
-        else if c == '/' && d == '/' { while i < n && s[i] != '\n' { i += 1 } }
+        else if c == '/' && d == '/' {
+            let is_doc = i + 2 < n && s[i + 2] == '/' && !(i + 3 < n && s[i + 3] == '/')
+            if is_doc && i != next { doc = base + i }
+            while i < n && s[i] != '\n' { i += 1 }
+            if is_doc { next = i + 1; while next < n && (s[next] == ' ' || s[next] == '\t') { next += 1 } }
+        }
         else if c == '/' && d == '*' {
             let at = i
+            if i + 3 < n && s[i + 2] == '*' && s[i + 3] != '/' && s[i + 3] != '*' { doc = base + i }
             i += 2
             while i + 1 < n && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }
             if i + 1 >= n { fail Err { msg: "unterminated comment", at: base + at, sure: true } }
@@ -106,13 +117,17 @@ pub fn lex(src: str, base: u64) -> Lexed fails { Err } {
             toks.push(Tok { kind: Kind.Punct, text: src[i..i + len].clone(), at: base + i })
             i += len
         }
+        if toks.len() > before { if doc != NONE { docs.insert(before, doc); doc = NONE } }
     }
     toks.push(Tok { kind: Kind.Eof, text: "", at: base + n })
-    Lexed { toks, strs }
+    Lexed { toks, strs, docs }
 }
 
-pub struct Parser { toks: Vec<Tok>, strs: Vec<Vec<u8>>, i: u64, a: Ast, src: str, base: u64, file: u64, contract: u64 }
+/// docs: token to the comment before it. doc: the one before the definition being read.
+pub struct Parser { toks: Vec<Tok>, strs: Vec<Vec<u8>>, docs: Map<u64, u64>, doc: u64, i: u64, a: Ast, src: str, base: u64, file: u64, contract: u64 }
 
+fn Parser.see_doc(mut p: Parser) { p.doc = p.docs.lookup(p.i) ?? NONE }
+fn Parser.keep_doc(mut p: Parser, doc: u64, kind: u64, id: u64) { if doc != NONE { p.a.docs.insert(8 * id + kind, doc) } }
 fn Parser.at(p: Parser) -> u64 { p.toks[p.i].at }
 fn Parser.kind(p: Parser) -> Kind { p.toks[p.i].kind }
 fn Parser.is(p: Parser, t: str) -> bool { p.toks[p.i].text == t && p.toks[p.i].kind != Kind.Str }
@@ -532,6 +547,7 @@ fn Parser.over(mut p: Parser) -> Over fails { Err } {
     o
 }
 fn Parser.func(mut p: Parser, kind: str) -> u64 fails { Err } {
+    let doc = p.doc
     let at = p.at()
     let name = if kind == "function" || kind == "modifier" { p.name()? } else { "" }
     let f = Fn { name, kind: kind.clone(), params: [], rets: [], vis: "", mutability: "nonpayable", invokes: [], body: NONE, contract: p.contract, file: p.file, at, open: false, over: Over { set: false, paths: [] } }
@@ -549,6 +565,7 @@ fn Parser.func(mut p: Parser, kind: str) -> u64 fails { Err } {
     if kind == "function" && f.vis == "" && f.contract != NONE { fail Err { msg: "No visibility specified for ${f.name}", at, sure: true } }
     if !p.eat(";") { f.body = p.block(false)? }
     p.a.fns.push(move f)
+    p.keep_doc(doc, 0, p.a.fns.len() - 1)
     p.a.fns.len() - 1
 }
 fn Parser.event(mut p: Parser) -> Event fails { Err } {
@@ -576,6 +593,8 @@ fn Parser.using(mut p: Parser) fails { Err } {
 }
 /// A definition allowed both in a file and in a contract. False if there is none here.
 fn Parser.common(mut p: Parser, mut out: Vec<(str, Decl)>) -> bool fails { Err } {
+    p.see_doc()
+    let doc = p.doc
     if p.eat("struct") {
         let name = p.name()?
         p.want("{")?
@@ -594,12 +613,14 @@ fn Parser.common(mut p: Parser, mut out: Vec<(str, Decl)>) -> bool fails { Err }
         let e = p.event()?
         let name = e.name.clone()
         p.a.events.push(move e)
+        p.keep_doc(doc, 2, p.a.events.len() - 1)
         out.push((name, Decl.Event { id: p.a.events.len() - 1 }))
     } else if p.is("error") && p.toks[p.i + 1].kind == Kind.Ident && p.next_is(2, "(") {
         p.i += 1
         let e = p.event()?
         let name = e.name.clone()
         p.a.errors.push(move e)
+        p.keep_doc(doc, 3, p.a.errors.len() - 1)
         out.push((name, Decl.Error { id: p.a.errors.len() - 1 }))
     } else if p.eat("type") {
         let name = p.name()?
@@ -614,6 +635,7 @@ fn Parser.common(mut p: Parser, mut out: Vec<(str, Decl)>) -> bool fails { Err }
 }
 fn Parser.state_var(mut p: Parser) -> u64 fails { Err } {
     let v = p.blank_var()
+    let doc = p.doc
     v.contract = p.contract
     v.tn = p.ty()?
     while true {
@@ -628,12 +650,14 @@ fn Parser.state_var(mut p: Parser) -> u64 fails { Err } {
     if p.eat("=") { v.init = p.expr()? } else if v.constant { fail Err { msg: "Uninitialized \"constant\" variable: ${v.name}", at: v.at, sure: true } }
     p.want(";")?
     p.a.vars.push(move v)
+    p.keep_doc(doc, 1, p.a.vars.len() - 1)
     p.a.vars.len() - 1
 }
 fn Parser.contract(mut p: Parser, kind: str) -> (str, Decl) fails { Err } {
     let at = p.at()
     let name = p.name()?
     let id = p.a.contracts.len()
+    p.keep_doc(p.doc, 4, id)
     let c = Contract { name: name.clone(), kind: kind.clone(), bases: [], decls: [], vars: [], fns: [], file: p.file, at }
     if p.eat("is") { while true { c.bases.push(p.invoke()?); if !p.eat(",") { break } } }
     // hold the index while the body is read: nothing nests contracts
@@ -718,9 +742,9 @@ fn pragma_ok(text: str) -> bool {
 
 /// Parses one file into the shared tree.
 pub fn parse_file(move a: Ast, name: str, src: str, base: u64) -> Ast fails { Err } {
-    let Lexed { toks, strs } = lex(src, base)?
+    let Lexed { toks, strs, docs } = lex(src, base)?
     let file = a.files.len()
-    let p = Parser { toks, strs, i: 0, a: move a, src: src.clone(), base, file, contract: NONE }
+    let p = Parser { toks, strs, docs, doc: NONE, i: 0, a: move a, src: src.clone(), base, file, contract: NONE }
     p.a.files.push(File { name: name.clone(), base, imports: [], decls: [] })
     let decls: Vec<(str, Decl)> = []
     let imports: Vec<Import> = []

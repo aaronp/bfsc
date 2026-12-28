@@ -18,6 +18,19 @@ fn join(from: str, p: str) -> str {
     std.text.join(out, "/")
 }
 fn file_named(a: Ast, name: str) -> u64 { for i in 0..a.files.len() { if a.files[i].name == name { return i } }; NONE }
+/// The file that `path` means in the file named `from`. Of the remappings, the longest context wins, then the longest prefix.
+fn Ast.imported(a: Ast, from: str, path: str) -> u64 {
+    let p = join(from, path)
+    let (context, prefix): (u64, u64) = (0, 0)
+    let target = ""
+    for m in a.maps {
+        if m.0.len() < context || !from.starts_with(m.0) || (m.1.len() < prefix && m.0.len() == context) || !p.starts_with(m.1) { continue }
+        context = m.0.len()
+        prefix = m.1.len()
+        target = m.2.clone()
+    }
+    file_named(a, "$target${p[prefix..]}")
+}
 
 /// Each file's names, its imports included. Files may import each other, so repeat until nothing is new.
 fn scopes(a: Ast) -> Vec<Map<str, Vec<Decl>>> fails { Err } {
@@ -29,7 +42,7 @@ fn scopes(a: Ast) -> Vec<Map<str, Vec<Decl>>> fails { Err } {
         out.push(m)
         let ids: Vec<u64> = []
         for i in f.imports {
-            let id = file_named(a, join(f.name, i.path))
+            let id = a.imported(f.name, i.path)
             if id == NONE { fail Err { msg: "Source not found: ${i.path}", at: i.at, sure: true } }
             ids.push(id)
         }

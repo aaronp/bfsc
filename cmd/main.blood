@@ -1,7 +1,6 @@
 /// The same command as src/cli.ts, which is what npm installs: test/cli.test.ts runs both.
 namespace bfsc_cmd
 
-const VERSION: str = "0.1.2"
 const OUTPUT: str = "\"abi\",\"evm.bytecode.object\",\"evm.deployedBytecode.object\""
 
 /// A small, fast Solidity compiler. Experimental and unaudited: use solc for anything that holds value.
@@ -138,7 +137,7 @@ fn compile(l: Load, files: Vec<str>) -> Vec<Unit> fails { Stop } {
     out
 }
 fn run(o: Args) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
-    if o.version { std.sys.Stdio.write_out("bfsc $VERSION\n")?; return }
+    if o.version { std.sys.Stdio.write_out("bfsc ${bfsc.VERSION}\n")?; return }
     if o.standard_json {
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
         std.sys.Stdio.write_out(bfsc.compile(input))?

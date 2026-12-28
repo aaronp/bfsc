@@ -32,7 +32,7 @@ self.onmessage = async ({ data: { id, source } }: MessageEvent<Ask>) => {
   try {
     const c = await compiler, src = await sources(source)
     if (id !== last) return // typed on since
-    // the settings are for solc, in the comparison: its best code, without the metadata that bfsc doesn't add
+    // the settings are for solc, in the comparison: its best code, and code alone, without the metadata's hash
     const input = JSON.stringify({ language: 'Solidity', sources: src, settings: { optimizer: { enabled: true, runs: 200 }, metadata: { appendCBOR: false }, outputSelection: { [FILE]: { '*': ['abi', 'evm.bytecode.object', 'evm.deployedBytecode.object'] } } } })
     const t = performance.now(), output = c.compile(input)
     self.postMessage({ id, ms: performance.now() - t, input, output, version: c.version() } satisfies Answer)

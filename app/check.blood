@@ -247,8 +247,8 @@ fn C.unreached(mut c: C, a: Ast, f: u64, b: Built) fails { Err } {
     try { c.lower(a, f)? } catch { e => c.sure(e)? }
     c.own = NONE
 }
-pub fn check(a: Ast, b: Built) fails { Err } {
-    if a.contracts.len() == 0 { return }
+pub fn check(a: Ast, b: Built) -> Defs fails { Err } {
+    if a.contracts.len() == 0 { return Defs { bases: [], own: [] } }
     let c = C.new(a, 0, false)
     c.dry = true
     try { c.names(a)? } catch { e => c.sure(e)? }
@@ -262,7 +262,7 @@ pub fn check(a: Ast, b: Built) fails { Err } {
         for k in ks {
             here(mut c, a, k)
             let s = c.sig(a, k) catch { e => { c.sure(e)?; continue } }
-            if m.contains_str(s) { return c.wrong<()>("${if k < GETTER && a.fns[k].kind != "function" { a.fns[k].kind.clone() } else { c.cand_name(a, k) }} is defined twice")? }
+            if m.contains_str(s) { return c.wrong<Defs>("${if k < GETTER && a.fns[k].kind != "function" { a.fns[k].kind.clone() } else { c.cand_name(a, k) }} is defined twice")? }
             m.insert(s, k)
         }
         let _ = m.remove("constructor")
@@ -270,4 +270,5 @@ pub fn check(a: Ast, b: Built) fails { Err } {
     }
     for d in 0..a.contracts.len() { c.contract_ok(a, ds, d, b)? }
     for f in 0..a.fns.len() { if a.fns[f].contract == NONE { c.says(a, f)?; c.unreached(a, f, b)? } }
+    ds
 }

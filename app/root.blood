@@ -17,10 +17,25 @@ fn wanted(sel: Option<std.json.Value>, file: str, name: str) -> bool {
     for f in [file.clone(), "*"] { if s.get_view(f) is .Some(m) { if m.get_view("*") is .Some(_) { return true }; if m.get_view(name) is .Some(_) { return true } } }
     false
 }
+/// Whether the caller asked for the output `what` itself, or everything, of `name` in `file`.
+fn asks(sel: Option<std.json.Value>, file: str, name: str, what: str) -> bool {
+    let .Some(s) = sel else { return false }
+    for f in [file.clone(), "*"] { if s.get_view(f) is .Some(m) { for n in [name.clone(), "*"] { if m.get_view(n) is .Some(l) { if l is .List { items } {
+        for i in 0..items.len() { let w = items[i].as_str() ?? ""; if w == what || w == "*" { return true } }
+    } } } } }
+    false
+}
 /// An object's code and `linkReferences`. A library without an address in `libs` ("file:Name" to 40 hex digits) leaves
 /// solc's placeholder for a linker to fill in.
-fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>) -> str {
+fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>, mut m: Meta) -> str fails { Err } {
     let o = b.objs.lookup(id) ?? Object.none()
+    // the ends of the code, now that every contract is built; `cborAuxdata` says where they are, as Solar does
+    let ends: Vec<(str, Vec<str>)> = []
+    for t in o.tails {
+        let v = m.cbor(a, t.0, b)?
+        for i in 0..v.len() { o.code[t.1 + i] = v[i] }
+        group(mut ends, "${a.files[a.contracts[t.0].file].name}:${a.contracts[t.0].name}", "{\"offset\":${t.1},\"value\":\"${std.text.to_hex(v)}\"}")
+    }
     let links = o.links.clone()
     links.sort_by_key { l => l.1 }
     let code = std.text.to_hex(o.code)
@@ -46,7 +61,7 @@ fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>) -> str {
         }
         if names.len() > 0 { files.push("${esc(a.files[f].name)}:{${std.text.join(names, ",")}}") }
     }
-    "{\"linkReferences\":{${std.text.join(files, ",")}},\"object\":\"${std.text.join(parts, "")}\"}"
+    "{\"cborAuxdata\":${grouped(ends, true)},\"linkReferences\":{${std.text.join(files, ",")}},\"object\":\"${std.text.join(parts, "")}\"}"
 }
 
 /// A message that isn't about a place in the source.
@@ -59,7 +74,40 @@ pub fn compile(input: [u8]) -> str {
     let .Object { keys, values } = sources else { return bad("no sources") }
     let sel: Option<std.json.Value> = match json.get_view("settings") { .Some(s) => match s.get_view("outputSelection") { .Some(o) => .Some(o.to_owned()), .None => .None }, .None => .None }
     let errors: Vec<str> = []
+    let asked = Asked.new()
     if json.get_view("settings") is .Some(s) {
+        if s.get_view("metadata") is .Some(x) {
+            if x is .Object { .. } {} else { return bad("\"settings.metadata\" must be an object") }
+            if x.get_view("appendCBOR") is .Some(y) { let .Some(v) = y.as_bool() else { return bad("\"settings.metadata.appendCBOR\" must be Boolean") }; asked.cbor = v }
+            if x.get_view("useLiteralContent") is .Some(y) { let .Some(v) = y.as_bool() else { return bad("\"settings.metadata.useLiteralContent\" must be Boolean") }; asked.literal = v }
+            if x.get_view("bytecodeHash") is .Some(y) {
+                asked.hash = y.as_str() ?? ""
+                let ok: Vec<str> = ["ipfs", "bzzr1", "none"]
+                if !ok.contains(asked.hash) { return bad("\"settings.metadata.bytecodeHash\" must be \"ipfs\", \"bzzr1\" or \"none\"") }
+                if !asked.cbor && asked.hash != "none" { return bad("When the parameter \"appendCBOR\" is set to false, the parameter \"bytecodeHash\" cannot be set to \"${asked.hash}\". The parameter \"bytecodeHash\" should either be skipped, or set to \"none\".") }
+                if asked.hash == "bzzr1" { return "{\"errors\":[${note("error", "Unsupported", "bfsc can't compile this: it has no Swarm hashes, so bytecodeHash can be ipfs or none")}]}" }
+            }
+        }
+        if s.get_view("optimizer") is .Some(x) {
+            if x is .Object { .. } {} else { return bad("\"settings.optimizer\" must be an object") }
+            if x.get_view("enabled") is .Some(y) { let .Some(v) = y.as_bool() else { return bad("The \"enabled\" setting must be a Boolean.") }; asked.optimizer = v }
+            if x.get_view("runs") is .Some(y) { let .Some(v) = y.as_u64() else { return bad("The \"runs\" setting must be an unsigned number.") }; asked.runs = v }
+        }
+        if s.get_view("remappings") is .Some(x) {
+            let .List { items } = x else { return bad("\"settings.remappings\" must be an array of strings.") }
+            for i in 0..items.len() {
+                let .Some(r) = items[i].as_str() else { return bad("\"settings.remappings\" must be an array of strings") }
+                let eq = r.find("=") catch { _ => return bad("Invalid remapping: \"$r\"") }
+                let colon = r[..eq].find(":") catch { _ => NONE }
+                let from = if colon == NONE { 0 } else { colon + 1 }
+                if from == eq { return bad("Invalid remapping: \"$r\"") }
+                let context: str = ""
+                if colon != NONE { context = r[..colon].clone() }
+                let prefix: str = r[from..eq].clone()
+                let target: str = r[eq + 1..].clone()
+                a.maps.push((move context, move prefix, move target))
+            }
+        }
         if s.get_view("evmVersion") is .Some(x) {
             let .Some(v) = x.as_str() else { return bad("evmVersion must be a string.") }
             let old: Vec<str> = ["homestead", "tangerineWhistle", "spuriousDragon", "byzantium", "constantinople", "petersburg", "istanbul", "berlin", "london", "paris", "shanghai"]
@@ -69,9 +117,11 @@ pub fn compile(input: [u8]) -> str {
             // Cancun's code runs on the later ones
             let ok: Vec<str> = ["cancun", "prague", "osaka"]
             if !ok.contains(v) { return bad("Invalid EVM version requested.") }
+            asked.evm = v
         }
         if s.get_view("viaIR") is .Some(x) {
             let .Some(ir) = x.as_bool() else { return bad("\"settings.viaIR\" must be a Boolean.") }
+            asked.ir = ir
             if ir { errors.push(note("warning", "Warning", "bfsc ignores viaIR: where Solidity leaves the order of evaluation open, this code follows solc without it")) }
         }
     }
@@ -84,20 +134,22 @@ pub fn compile(input: [u8]) -> str {
         } } }
     } } }
     let base: u64 = 0
+    let texts: Vec<str> = []
     for i in 0..keys.len() {
         let .Some(content) = values[i].get_view("content") else { return bad("${keys[i]} has no content") }
         let .Some(src) = content.as_str() else { return bad("${keys[i]} has no content") }
         a = try { parse_file(move a, keys[i], src, base)? } catch { e => { let x = Ast.new(); x.files.push(File { name: keys[i].clone(), base, imports: [], decls: [] }); return "{\"errors\":[${problem(x, e)}]}" } }
         base += src.len() + 1
+        texts.push(move src)
     }
     let names = Ast.new()
     for f in a.files { names.files.push(File { name: f.name.clone(), base: f.base, imports: [], decls: [] }) }
     a = try { link(move a)? } catch { e => return "{\"errors\":[${problem(names, e)}]}" }
-    let b = Built { objs: Map.new(), events: Map.new(), errors: Map.new(), seen: Set.new() }
+    let b = Built { tail: asked.tail(), objs: Map.new(), events: Map.new(), errors: Map.new(), seen: Set.new() }
     let files: Vec<str> = []
+    let made: Vec<(u64, str, u64, str)> = []
     let failed = false
     for f in 0..a.files.len() {
-        let cs: Vec<str> = []
         for d in a.files[f].decls {
             let .Contract { id } = d.1 else { continue }
             if !wanted(sel, a.files[f].name, d.0) { continue }
@@ -107,12 +159,31 @@ pub fn compile(input: [u8]) -> str {
             } catch { e => { errors.push(problem(a, e)); failed = true; continue } }
             let run = b.objs.lookup(2 * id) ?? Object.none()
             if run.code.len() > 24576 { errors.push(note("warning", "Warning", "${d.0} is ${run.code.len()} bytes, over the 24576 a chain accepts")) }
-            cs.push("${esc(d.0)}:{\"abi\":$r,\"evm\":{\"bytecode\":${code_json(a, b, 2 * id + 1, libs)},\"deployedBytecode\":${code_json(a, b, 2 * id, libs)}}}")
+            made.push((f, d.0.clone(), id, r))
         }
-        if cs.len() > 0 { files.push("${esc(a.files[f].name)}:{${std.text.join(cs, ",")}}") }
     }
     // with nothing refused yet, the mistakes that don't stop a build
-    if !failed { try { check(a, b)? } catch { e => { errors.push(problem(a, e)); files = [] } } }
+    let ds = Defs { bases: [], own: [] }
+    if !failed { ds = try { check(a, b)? } catch { e => { errors.push(problem(a, e)); made = []; Defs { bases: [], own: [] } } } }
+    if failed { made = [] }
+    try {
+        let m = Meta { docs: Docs { texts, ds }, asked, libs: libs.clone(), files: Map.new(), done: Map.new() }
+        // the contracts inside others too: their constructors may add events and errors to their ABIs
+        if b.tail > 0 { for x in made { for t in (b.objs.lookup(2 * x.2 + 1) ?? Object.none()).tails { build(a, t.0, true, mut b, [])? } } }
+        let i: u64 = 0
+        while i < made.len() {
+            let f = made[i].0
+            let cs: Vec<str> = []
+            while i < made.len() {
+                if made[i].0 != f { break }
+                let (_f, name, id, r) = made[i].clone()
+                let meta = if asks(sel, a.files[f].name, name, "metadata") { ",\"metadata\":${esc(m.of(a, id, b)?)}" } else { "" }
+                cs.push("${esc(name)}:{\"abi\":$r,\"evm\":{\"bytecode\":${code_json(a, b, 2 * id + 1, libs, mut m)?},\"deployedBytecode\":${code_json(a, b, 2 * id, libs, mut m)?}}$meta}")
+                i += 1
+            }
+            files.push("${esc(a.files[f].name)}:{${std.text.join(cs, ",")}}")
+        }
+    } catch { e => { errors.push(problem(a, e)); files = [] } }
     "{\"contracts\":{${std.text.join(files, ",")}}${if errors.len() > 0 { ",\"errors\":[${std.text.join(errors, ",")}]" } else { "" }}}"
 }
 @export("bfsc_compile")

@@ -35,7 +35,7 @@ function contract(name: string, r: ReturnType<typeof rng>): Record<string, strin
   // types at the top of the file (or in another one), so that a library can use them too
   const top = below(3) > 0, split = top && below(2) > 0, Lib = split && below(2) ? 'Lx' : 'Lib', Kid = split && below(2) ? 'Kx' : 'Kid'
   const fns: Fn[] = [], outer: Fn[] = [], libs: Fn[] = []
-  let kid: { ps: T[]; r: T } | undefined
+  let kid: { ps: T[]; r: T; loud: boolean } | undefined
   const consts: Var[] = Array.from({ length: 2 }, () => ({ n: fresh('K'), t: pick([...VALUES, 'uint256']), loc: '', fixed: true }))
   const immut: Var[] = Array.from({ length: 2 }, () => ({ n: fresh('I'), t: pick(VALUES), loc: '', fixed: true }))
   const elem = (t: T): T | undefined => { const m = /^(.*)\[\d*\]$/.exec(t); return m?.[1] }
@@ -243,7 +243,7 @@ function contract(name: string, r: ReturnType<typeof rng>): Record<string, strin
         return `try ${go} returns (${f.r}${at} ${n}) ${good} ${below(2) ? `catch Error(string memory) ${block(0)} ` : ''}${below(2) ? `catch Panic(uint256) ${block(0)} ` : ''}catch${below(2) ? ' (bytes memory)' : ''} ${block(0)}`
       })
       if (kid && !bare && room > 0) opts.push(() => {
-        const n = fresh('k'), o = pick(['', '', '{value: 1}', `{salt: ${typed('bytes32')}, value: ${below(3)}}`]), make = `new ${Kid}${o}(${kid!.ps.map(arg).join(', ')})`, p = place(kid!.r, true)
+        const n = fresh('k'), any = pick(['', '', '{value: 1}', `{salt: ${typed('bytes32')}, value: ${below(3)}}`]), o = kid!.loud && any.includes('salt') ? '' : any, make = `new ${Kid}${o}(${kid!.ps.map(arg).join(', ')})`, p = place(kid!.r, true)
         // a salted one's address follows from its code, which differs, and its events would show that
         const use = o.includes('salt') ? '' : `${p ? `${p} = ` : ''}${n}.peek(${ex('uint256')});`
         return below(2) ? `{ ${Kid} ${n} = ${make}; ${use} }` : `try ${make} returns (${Kid} ${n}) { ${use} } catch${below(2) ? ' (bytes memory)' : ''} ${block(0)}`
@@ -301,7 +301,7 @@ function contract(name: string, r: ReturnType<typeof rng>): Record<string, strin
   vars = kv.slice(); const kb = stmt(1); depth = 0
   vars = [{ n: 'h', t: 'uint256', loc: '' }]; const kq = `${stmt(1)} return ${ex(kr)};`
   const born = `contract Kid is Base {\n${own.map((v) => `  ${v.t} internal ${v.n};`).join('\n')}\n  constructor(${kv.map((v) => `${v.t}${isRef(v.t) ? ' memory' : ''} ${v.n}`).join(', ')}) payable { ${own.map((v, i) => `${v.n} = c${i};`).join(' ')} ${kb} }\n  function peek(uint256 h) external returns (${kr}) { ${kq} }\n}`
-  kid = { ps: kp, r: kr }
+  kid = { ps: kp, r: kr, loud: kb.includes('emit ') }
   immut.push(...hidden); consts.push(...con)
   seen = state; bare = false
   for (let i = 2 + below(4); i--;) fn(false)

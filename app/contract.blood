@@ -316,7 +316,8 @@ fn C.constructor(mut c: C, a: Ast, runtime: Object) fails { Err } {
     c.ir.do_op(0xf3, vec2(p, n))
 }
 
-pub struct Built { objs: Map<u64, Object>, events: Map<u64, Vec<u64>>, errors: Map<u64, Vec<u64>>, seen: Set<u64> }
+/// tail: how many bytes each contract's code ends with, for the hash of its metadata
+pub struct Built { tail: u64, objs: Map<u64, Object>, events: Map<u64, Vec<u64>>, errors: Map<u64, Vec<u64>>, seen: Set<u64> }
 /// Why it can't be deployed by itself: "" if it can.
 pub fn abstract_(a: Ast, d: u64) -> bool { a.contracts[d].kind == "abstract" || a.contracts[d].kind == "interface" }
 
@@ -341,7 +342,7 @@ pub fn build(a: Ast, d: u64, creation: bool, mut b: Built, move stack: Vec<u64>)
         build(a, o.0, o.1, mut b, stack.clone())?
         data.push(b.objs.lookup(2 * o.0 + (if o.1 { 1 } else { 0 })) ?? Object.none())
     }
-    let o = emit(c.ir, main, if creation { c.imms.len() } else { 0 }, data) catch { Err { msg, .. } => fail Err { msg: "${a.contracts[d].name}: $msg", at: a.contracts[d].at, sure: false } }
+    let o = emit(c.ir, main, if creation { c.imms.len() } else { 0 }, data, (d, if creation { 0 } else { b.tail })) catch { Err { msg, .. } => fail Err { msg: "${a.contracts[d].name}: $msg", at: a.contracts[d].at, sure: false } }
     b.objs.insert(id, o)
     b.note(c)
 }
