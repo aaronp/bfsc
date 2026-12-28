@@ -1,0 +1,106 @@
+namespace bfsc
+
+// Standard JSON in, solc's output shape out: `abi`, `evm.bytecode.object`, `evm.deployedBytecode.object`, `errors`.
+
+fn esc(s: str) -> str { std.json.encode(s) }
+fn problem(a: Ast, e: Err) -> str {
+    let file = ""
+    let at: u64 = 0
+    for f in a.files { if f.base <= e.at { file = f.name.clone(); at = e.at - f.base } }
+    let kind = if e.sure { "TypeError" } else { "Unsupported" }
+    let msg = if e.sure { e.msg.clone() } else { "bfsc can't compile this: ${e.msg}" }
+    "{\"component\":\"general\",\"formattedMessage\":${esc("$kind: $msg ($file:$at)")},\"message\":${esc(msg)},\"severity\":\"error\",\"sourceLocation\":{\"end\":${at + 1},\"file\":${esc(file)},\"start\":$at},\"type\":\"$kind\"}"
+}
+/// Whether the caller asked for `name` in `file`.
+fn wanted(sel: Option<std.json.Value>, file: str, name: str) -> bool {
+    let .Some(s) = sel else { return true }
+    for f in [file.clone(), "*"] { if s.get_view(f) is .Some(m) { if m.get_view("*") is .Some(_) { return true }; if m.get_view(name) is .Some(_) { return true } } }
+    false
+}
+/// An object's code and `linkReferences`. A library without an address in `libs` ("file:Name" to 40 hex digits) leaves
+/// solc's placeholder for a linker to fill in.
+fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>) -> str {
+    let o = b.objs.lookup(id) ?? Object.none()
+    let links = o.links.clone()
+    links.sort_by_key { l => l.1 }
+    let code = std.text.to_hex(o.code)
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    let left: Vec<(u64, u64)> = []
+    for l in links {
+        let k = a.contracts[l.0]
+        let name = "${a.files[k.file].name}:${k.name}"
+        parts.push(code[2 * at..2 * l.1].clone())
+        if libs.lookup_str(name) is .Some(x) { parts.push(x) } else { parts.push("__$$${std.text.to_hex(std.crypto.keccak256(std.bytes.of_str(name)).to_vec())[..34]}$$__"); left.push(l) }
+        at = l.1 + 20
+    }
+    parts.push(code[2 * at..].clone())
+    let files: Vec<str> = []
+    for f in 0..a.files.len() {
+        let names: Vec<str> = []
+        for d in a.files[f].decls {
+            let .Contract { id: k } = d.1 else { continue }
+            let places: Vec<str> = []
+            for l in left { if l.0 == k { places.push("{\"length\":20,\"start\":${l.1}}") } }
+            if places.len() > 0 { names.push("${esc(d.0)}:[${std.text.join(places, ",")}]") }
+        }
+        if names.len() > 0 { files.push("${esc(a.files[f].name)}:{${std.text.join(names, ",")}}") }
+    }
+    "{\"linkReferences\":{${std.text.join(files, ",")}},\"object\":\"${std.text.join(parts, "")}\"}"
+}
+
+fn bad(e: str) -> str { "{\"errors\":[{\"component\":\"general\",\"formattedMessage\":${esc(e)},\"message\":${esc(e)},\"severity\":\"error\",\"type\":\"JSONError\"}]}" }
+pub fn compile(input: [u8]) -> str {
+    let a = Ast.new()
+    let json = try { std.json.Value.parse_bytes(input)? } catch { _ => return bad("the input isn't JSON") }
+    let .Some(sources) = json.get_view("sources") else { return bad("no sources") }
+    let .Object { keys, values } = sources else { return bad("no sources") }
+    let sel: Option<std.json.Value> = match json.get_view("settings") { .Some(s) => match s.get_view("outputSelection") { .Some(o) => .Some(o.to_owned()), .None => .None }, .None => .None }
+    let libs: Map<str, str> = Map.new()
+    if json.get_view("settings") is .Some(s) { if s.get_view("libraries") is .Some(l) { if l is .Object { keys: in_files, values: sets } {
+        for i in 0..in_files.len() { if sets[i] is .Object { keys: names, values: ats } { for j in 0..names.len() {
+            let x = ats[j].as_str() ?? ""
+            if x.len() != 42 || !x.starts_with("0x") || (std.text.from_hex(x[2..]) catch { _ => [] }).len() != 20 { return bad("the address of library ${names[j]} isn't 0x and 40 hex digits") }
+            libs.insert("${in_files[i]}:${names[j]}", x[2..].lower())
+        } } }
+    } } }
+    let base: u64 = 0
+    for i in 0..keys.len() {
+        let .Some(content) = values[i].get_view("content") else { return bad("${keys[i]} has no content") }
+        let .Some(src) = content.as_str() else { return bad("${keys[i]} has no content") }
+        a = try { parse_file(move a, keys[i], src, base)? } catch { e => { let x = Ast.new(); x.files.push(File { name: keys[i].clone(), base, imports: [], decls: [] }); return "{\"errors\":[${problem(x, e)}]}" } }
+        base += src.len() + 1
+    }
+    let names = Ast.new()
+    for f in a.files { names.files.push(File { name: f.name.clone(), base: f.base, imports: [], decls: [] }) }
+    a = try { link(move a)? } catch { e => return "{\"errors\":[${problem(names, e)}]}" }
+    let b = Built { objs: Map.new(), events: Map.new(), errors: Map.new(), seen: Set.new() }
+    let errors: Vec<str> = []
+    let files: Vec<str> = []
+    let failed = false
+    for f in 0..a.files.len() {
+        let cs: Vec<str> = []
+        for d in a.files[f].decls {
+            let .Contract { id } = d.1 else { continue }
+            if !wanted(sel, a.files[f].name, d.0) { continue }
+            let r = try {
+                if !abstract_(a, id) { build(a, id, true, mut b, [])? } else if a.contracts[id].kind == "abstract" { survey(a, id, mut b)? }
+                abi(a, id, b.events.lookup(id) ?? [], b.errors.lookup(id) ?? [])?
+            } catch { e => { errors.push(problem(a, e)); failed = true; continue } }
+            let run = b.objs.lookup(2 * id) ?? Object.none()
+            if run.code.len() > 24576 { errors.push("{\"component\":\"general\",\"formattedMessage\":\"\",\"message\":${esc("${d.0} is ${run.code.len()} bytes, over the 24576 a chain accepts")},\"severity\":\"warning\",\"type\":\"Warning\"}") }
+            cs.push("${esc(d.0)}:{\"abi\":$r,\"evm\":{\"bytecode\":${code_json(a, b, 2 * id + 1, libs)},\"deployedBytecode\":${code_json(a, b, 2 * id, libs)}}}")
+        }
+        if cs.len() > 0 { files.push("${esc(a.files[f].name)}:{${std.text.join(cs, ",")}}") }
+    }
+    // with nothing refused yet, the mistakes that don't stop a build
+    if !failed { try { check(a, b)? } catch { e => { errors.push(problem(a, e)); files = [] } } }
+    "{\"contracts\":{${std.text.join(files, ",")}}${if errors.len() > 0 { ",\"errors\":[${std.text.join(errors, ",")}]" } else { "" }}}"
+}
+@export("bfsc_compile")
+pub fn bfsc_compile(input: [u8], mut out: [u8]) -> u64 {
+    let r = compile(input)
+    let v: [u8] = r
+    if v.len() <= out.len() { for i in 0..v.len() { out[i] = v[i] } }
+    v.len()
+}

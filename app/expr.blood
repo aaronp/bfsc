@@ -1,0 +1,1184 @@
+namespace bfsc
+
+/// Where something is, or (`Val`) just what it is.
+pub enum Lv {
+    Val { v: Val }
+    Var { ids: Vec<u64>, ty: u64 }
+    Stor { slot: u64, off: u64, ty: u64, tr: bool }
+    Mem { p: u64, ty: u64 }
+    Byte { p: u64 }
+    SByte { slot: u64, i: u64 }
+    Imm { k: u64, ty: u64 }
+    Many { items: Vec<Lv> }
+    Skip
+}
+@derive(Copy) struct Mark { blk: u64, pos: u64, tick: u64 }
+
+pub fn C.mark(c: C) -> Mark { Mark { blk: c.ir.cur, pos: c.ir.blocks[c.ir.cur].len(), tick: c.ir.tick } }
+/// If statements were emitted since `m`, fixes these words as they were at `m`.
+fn C.pin(mut c: C, mut words: Vec<u64>, m: Mark) {
+    if c.ir.tick == m.tick { return }
+    let pos = m.pos
+    for i in 0..words.len() {
+        if c.ir.steady(words[i]) { continue }
+        let id = c.ir.fresh()
+        let _ = c.ir.frozen.insert(id)
+        c.ir.ss.push(S.Let { vars: vec1(id), x: words[i] })
+        let n = c.ir.ss.len() - 1
+        let _ = c.ir.blocks[m.blk].insert(pos, n) catch { _ => () }
+        pos += 1
+        words[i] = c.ir.v(id)
+    }
+}
+/// Evaluates in order; earlier values are safe from the later ones' effects.
+pub fn C.many(mut c: C, a: Ast, ids: Vec<u64>) -> Vec<Val> fails { Err } {
+    let out: Vec<Val> = []
+    let marks: Vec<Mark> = []
+    for id in ids { out.push(c.e(a, id)?); marks.push(c.mark()) }
+    c.pin_all(mut out, marks)
+    out
+}
+/// Arguments for parameters of the types in one of `lists`: what storage or calldata holds is copied to memory at once
+/// where the parameter is in memory, since a later argument may change it.
+pub fn C.many_as(mut c: C, a: Ast, ids: Vec<u64>, lists: Vec<Vec<u64>>) -> Vec<Val> fails { Err } {
+    let out: Vec<Val> = []
+    let marks: Vec<Mark> = []
+    for i in 0..ids.len() {
+        let x = c.e(a, ids[i])?
+        let loc = c.t.loc(x.ty)
+        if (loc == LS || loc == LC) && i + 1 < ids.len() {
+            let some = false
+            let all = true
+            for l in lists { if l.len() == ids.len() { if c.can(a, x.ty, l[i])? { some = true; if c.t.loc(l[i]) != LM { all = false } } } }
+            if some && all { x = c.conv(a, x, c.t.at(x.ty, LM), false)? }
+        }
+        out.push(x)
+        marks.push(c.mark())
+    }
+    c.pin_all(mut out, marks)
+    out
+}
+/// What was emitted from `m0` to `m1` now comes after what was emitted since, whose results are `vals`.
+pub fn C.later(mut c: C, m0: Mark, m1: Mark, mut vals: Vec<Val>) {
+    if m1.pos == m0.pos { return }
+    let list = c.ir.blocks[m0.blk].clone()
+    let out: Vec<u64> = []
+    for i in 0..m0.pos { out.push(list[i]) }
+    for i in m1.pos..list.len() { out.push(list[i]) }
+    let here = Mark { blk: m0.blk, pos: out.len(), tick: m0.tick }
+    for i in m0.pos..m1.pos { out.push(list[i]) }
+    c.ir.blocks[m0.blk] = out
+    if m1.tick == m0.tick { return }
+    let marks: Vec<Mark> = []
+    for _ in vals { marks.push(here) }
+    c.pin_all(mut vals, marks)
+}
+pub fn C.pin_all(mut c: C, mut vals: Vec<Val>, marks: Vec<Mark>) {
+    let i = vals.len()
+    while i > 0 { i -= 1; let w = vals[i].w.clone(); c.pin(mut w, marks[i]); vals[i].w = w }
+}
+pub fn C.e(mut c: C, a: Ast, id: u64) -> Val fails { Err } {
+    let l = c.node(a, id)?
+    let v = c.read(a, l)?
+    // `x.code` used as bytes
+    if c.ty(v.ty) is .Tuple { id: t } { if c.t.tuples[t].len() == 2 { if c.ty(c.t.tuples[t][0]) == (Ty.Magic { m: Mg.Static }) {
+        c.basics()
+        if c.need("extcode") { c.yul("function extcode(x) -> p { let n := extcodesize(x) p := alloc(add(n, 32)) mstore(p, n) extcodecopy(x, add(p, 32), 0, n) }") }
+        let x = c.ir.call("extcode", v.w.clone())
+        return Val { ty: BYTES, w: vec1(c.ir.tmp(x)) }
+    } } }
+    v
+}
+/// Evaluates and converts.
+pub fn C.want(mut c: C, a: Ast, id: u64, ty: u64) -> Val fails { Err } { let v = c.e(a, id)?; c.conv(a, v, ty, false)? }
+pub fn C.word(mut c: C, a: Ast, id: u64, ty: u64) -> u64 fails { Err } { c.want(a, id, ty)?.w[0] }
+fn val(ty: u64, x: u64) -> Lv { Lv.Val { v: Val { ty, w: vec1(x) } } }
+fn C.meta(mut c: C, t: u64) -> Lv { let ty = c.t.of(Ty.Meta { t }); Lv.Val { v: Val { ty, w: [] } } }
+fn C.magic(mut c: C, m: Mg, move w: Vec<u64>) -> Lv { let ty = c.t.of(Ty.Magic { m }); Lv.Val { v: Val { ty, w } } }
+
+// ── reading and writing places ───────────────────────────────────────────────
+
+fn C.sload_as(mut c: C, a: Ast, slot: u64, off: u64, t0: u64, tr: bool) -> u64 fails { Err } {
+    let raw = c.ir.op1(if tr { 0x5c } else { 0x54 }, slot)
+    let n = c.bytes(a, t0)?
+    if n == 32 { return raw }
+    let k = c.ir.n(8)
+    let s = c.ir.op2(0x02, off, k)
+    let x = c.ir.op2(0x1c, s, raw)
+    let t = c.under(a, t0)?
+    if c.ty(t) is .FixB { n: m } { return c.shift(0x1b, 256 - 8 * m, x) }
+    if c.ty(t) is .Enum { .. } | .Bool { let m = c.ir.n(255); return c.ir.op2(0x16, x, m) }
+    if c.ty(t) is .Fi { .. } { return c.no<u64>("internal function pointer in storage")? }
+    c.cut(a, t, x)?
+}
+pub fn C.read(mut c: C, a: Ast, l: Lv) -> Val fails { Err } {
+    match l {
+        .Val { v } => v.clone()
+        .Var { ids, ty } => {
+            if c.unset.len() > 0 { if c.unset.contains(ids[0]) { return c.wrong<Val>("this ${c.show(a, ty)} pointer is used before it is assigned")? } }
+            let w: Vec<u64> = []
+            for i in ids { w.push(c.ir.v(i)) }
+            Val { ty, w }
+        }
+        .Stor { slot, off, ty, tr } => {
+            if !c.t.is_value(ty) { return Val { ty, w: vec1(slot) } }
+            if c.ty(ty) is .Fe { .. } {
+                let raw0 = c.ir.op1(if tr { 0x5c } else { 0x54 }, slot)
+                let k = c.ir.n(8)
+                let s = c.ir.op2(0x02, off, k)
+                let raw1 = c.ir.op2(0x1c, s, raw0)
+                let raw = c.ir.tmp(raw1)
+                let x0 = c.shift(0x1c, 32, raw)
+                let x = c.cut(a, ADDR, x0)?
+                let m = c.ir.n(0xffff_ffff)
+                let sel = c.ir.op2(0x16, raw, m)
+                return Val { ty, w: vec2(x, sel) }
+            }
+            let x = c.sload_as(a, slot, off, ty, tr)?
+            Val { ty, w: vec1(x) }
+        }
+        .Mem { p, ty } => {
+            let x = c.ir.op1(0x51, p)
+            if c.ty(ty) is .Enum { id } { let _ = c.tidy(a, ty, "")?; return Val { ty, w: vec1(c.ir.call("enm${a.enums[id].items.len()}", vec1(x))) } }
+            let y = if c.t.is_value(ty) { c.cut(a, ty, x)? } else { x }
+            Val { ty, w: vec1(y) }
+        }
+        .Byte { p } => { let x = c.ir.op1(0x51, p); let t = c.t.of(Ty.FixB { n: 1 }); let y = c.cut(a, t, x)?; Val { ty: t, w: vec1(y) } }
+        .SByte { slot, i } => { c.basics(); let t = c.t.of(Ty.FixB { n: 1 }); Val { ty: t, w: vec1(c.ir.call("sbrd", vec2(slot, i))) } }
+        .Imm { k, ty } => {
+            if c.creation { let p = c.ir.n(0x80 + 32 * k); return Val { ty, w: vec1(c.ir.op1(0x51, p)) } }
+            Val { ty, w: vec1(c.ir.x(X.Imm { id: k })) }
+        }
+        .Many { items } => {
+            let tys: Vec<u64> = []
+            let w: Vec<u64> = []
+            for i in items { let v = c.read(a, i)?; tys.push(v.ty); w.append_copy(v.w) }
+            Val { ty: c.t.tuple(tys), w }
+        }
+        .Skip => c.no<Val>("empty tuple element")?
+    }
+}
+fn C.lv_type(c: C, l: Lv) -> u64 {
+    match l { .Val { v } => v.ty, .Var { ty, .. } | .Stor { ty, .. } | .Mem { ty, .. } | .Imm { ty, .. } => ty, .Byte { .. } | .SByte { .. } => NONE, _ => NONE }
+}
+fn C.store_word(mut c: C, a: Ast, slot: u64, off: u64, ty: u64, x0: u64, tr: bool) fails { Err } {
+    let n = c.bytes(a, ty)?
+    let (ld, sv) = if tr { (0x5cu8, 0x5du8) } else { (0x54u8, 0x55u8) }
+    if n == 32 { c.ir.do_op(sv, vec2(slot, x0)); return }
+    let t = c.under(a, ty)?
+    let x = match c.ty(t) {
+        .FixB { n: m } => c.shift(0x1c, 256 - 8 * m, x0)
+        .Int { bits } => { let m = c.ir.lit(low_mask(bits)); c.ir.op2(0x16, x0, m) }
+        .Fi { .. } => c.no<u64>("internal function pointer in storage")?
+        _ => x0
+    }
+    let s = c.ir.tmp(slot)
+    let k = c.ir.n(8)
+    let by0 = c.ir.op2(0x02, off, k)
+    let by = c.ir.tmp(by0)
+    let old = c.ir.op1(ld, s)
+    let m = c.ir.lit(low_mask(8 * n))
+    let hole0 = c.ir.op2(0x1b, by, m)
+    let hole = c.ir.op1(0x19, hole0)
+    let kept = c.ir.op2(0x16, old, hole)
+    let put = c.ir.op2(0x1b, by, x)
+    let all = c.ir.op2(0x17, kept, put)
+    c.ir.do_op(sv, vec2(s, all))
+}
+/// Assigns; the value is converted to the place's type.
+pub fn C.write(mut c: C, a: Ast, l: Lv, v0: Val) fails { Err } {
+    if l is .Stor { .. } | .SByte { .. } | .Imm { .. } { c.touch(a, 2)? }
+    match l {
+        .Var { ids, ty } => {
+            c.point(ids[0])
+            let v = c.conv(a, v0, ty, false)?
+            if ids.len() == 1 { c.ir.set1(ids[0], v.w[0]); return }
+            // both words before either changes
+            let t: Vec<u64> = []
+            for x in v.w { t.push(c.ir.tmp(x)) }
+            for i in 0..ids.len() { c.ir.set1(ids[i], t[i]) }
+        }
+        .Stor { slot, off, ty, tr } => {
+            if c.t.is_value(ty) {
+                let v = c.conv(a, v0, ty, false)?
+                if v.w.len() == 2 { let s = c.shift(0x1b, 32, v.w[0]); let x = c.ir.op2(0x17, s, v.w[1]); return c.store_word(a, slot, off, ty, x, tr)? }
+                return c.store_word(a, slot, off, ty, v.w[0], tr)?
+            }
+            let v = if c.ty(v0.ty) is .Lit { .. } { c.conv(a, v0, c.t.at(ty, LM), false)? } else { v0.clone() }
+            if c.t.at(v.ty, LS) != ty { return c.no<()>("copying ${c.show(a, v.ty)} into ${c.show(a, ty)}")? }
+            let f = c.to_storage(a, v.ty)?
+            let args = vec1(slot)
+            args.append_copy(v.w)
+            let x = c.ir.call(f, args)
+            c.ir.st(S.Do { x })
+        }
+        .Mem { p, ty } => { let v = c.conv(a, v0, ty, false)?; if v.w.len() != 1 { return c.no<()>("this value in memory")? }; c.ir.do_op(0x52, vec2(p, v.w[0])) }
+        .Byte { p } => { let t = c.t.of(Ty.FixB { n: 1 }); let v = c.conv(a, v0, t, false)?; let x = c.shift(0x1c, 248, v.w[0]); c.ir.do_op(0x53, vec2(p, x)) }
+        .SByte { slot, i } => { c.basics(); let t = c.t.of(Ty.FixB { n: 1 }); let v = c.conv(a, v0, t, false)?; let x = c.ir.call("sbwr", vec3(slot, i, v.w[0])); c.ir.st(S.Do { x }) }
+        .Imm { k, ty } => { if !c.creation { return c.wrong<()>("an immutable can only be assigned in the constructor")? }; let v = c.conv(a, v0, ty, false)?; let p = c.ir.n(0x80 + 32 * k); c.ir.do_op(0x52, vec2(p, v.w[0])) }
+        .Many { items } => {
+            let .Tuple { id } = c.ty(v0.ty) else { return c.wrong<()>("assigning one value to several places")? }
+            let tys = c.t.tuples[id].clone()
+            if tys.len() != items.len() { return c.wrong<()>("a tuple of another size")? }
+            let parts: Vec<Val> = []
+            let at: u64 = 0
+            for t in tys {
+                let n = c.t.words(t)
+                let w: Vec<u64> = []
+                for k in at..at + n { w.push(c.ir.tmp(v0.w[k])) }
+                parts.push(Val { ty: t, w })
+                at += n
+            }
+            let i = items.len()
+            while i > 0 { i -= 1; if items[i] is .Skip { continue }; c.write(a, items[i], parts[i])? }
+        }
+        .Skip => ()
+        .Val { .. } => return c.wrong<()>("this can't be assigned to")?
+    }
+}
+/// The same place with its address worked out once.
+fn C.settle(mut c: C, l: Lv) -> Lv {
+    match l {
+        .Stor { slot, off, ty, tr } => { let s = c.ir.tmp(slot); let o = c.ir.tmp(off); Lv.Stor { slot: s, off: o, ty, tr } }
+        .Mem { p, ty } => { let q = c.ir.tmp(p); Lv.Mem { p: q, ty } }
+        .Byte { p } => { let q = c.ir.tmp(p); Lv.Byte { p: q } }
+        .SByte { slot, i } => { let s = c.ir.tmp(slot); let k = c.ir.tmp(i); Lv.SByte { slot: s, i: k } }
+        .Many { items } => { let out: Vec<Lv> = []; for i in items { out.push(c.settle(i)) }; Lv.Many { items: out } }
+        _ => l.clone()
+    }
+}
+/// The zero value of a type for a local or `delete`.
+pub fn C.zero(mut c: C, a: Ast, ty: u64) -> Val fails { Err } {
+    if c.ty(ty) is .Fi { .. } { c.basics(); let f = c.ir.func("rev_fn"); let x = c.ir.x(X.FnPtr { f }); return Val { ty, w: vec1(x) } }
+    if !c.t.is_value(ty) && c.t.loc(ty) == LM { let f = c.zero_mem(a, ty)?; let x = c.ir.call(f, []); let y = c.ir.tmp(x); return Val { ty, w: vec1(y) } }
+    let w: Vec<u64> = []
+    for _i in 0..c.t.words(ty) { w.push(c.ir.n(0)) }
+    Val { ty, w }
+}
+
+// ── names ────────────────────────────────────────────────────────────────────
+
+pub fn C.fn_types(mut c: C, a: Ast, f: u64) -> (Vec<u64>, Vec<u64>) fails { Err } {
+    let k = a.fns[f]
+    (c.var_types(a, k.params, k.contract, k.file)?, c.var_types(a, k.rets, k.contract, k.file)?)
+}
+/// Parameters and results of a getter.
+pub fn C.getter_types(mut c: C, a: Ast, v: u64) -> (Vec<u64>, Vec<u64>) fails { Err } {
+    let k = a.vars[v]
+    let t = c.tn(a, k.tn, k.contract, k.file, LS)?
+    let params: Vec<u64> = []
+    while true {
+        match c.ty(t) {
+            .Map { k: key, v: value } => { params.push(key); t = c.t.at(value, LS) }
+            .Arr { elem, .. } => { params.push(U256); t = c.t.at(elem, LS) }
+            _ => break
+        }
+    }
+    let rets: Vec<u64> = []
+    if c.ty(t) is .Struct { id, .. } { let ms = c.members(a, id)?; for m in ms { if !(c.ty(m) is .Map { .. } | .Arr { .. }) { rets.push(c.t.at(m, LM)) } } }
+    else { rets.push(c.t.at(t, LM)) }
+    (params, rets)
+}
+pub fn C.cand_types(mut c: C, a: Ast, k: u64) -> (Vec<u64>, Vec<u64>, str) fails { Err } {
+    if k >= GETTER { let (p, r) = c.getter_types(a, k - GETTER)?; return (p, r, "view") }
+    let (p, r) = c.fn_types(a, k)?
+    (p, r, a.fns[k].mutability.clone())
+}
+pub fn C.cand_name(a_: C, a: Ast, k: u64) -> str { if k >= GETTER { a.vars[k - GETTER].name.clone() } else { a.fns[k].name.clone() } }
+pub fn C.signature(mut c: C, a: Ast, k: u64) -> str fails { Err } {
+    let (p, _r, _m) = c.cand_types(a, k)?
+    let n = c.cand_name(a, k)
+    if k < GETTER { if a.fns[k].contract != NONE { if a.contracts[a.fns[k].contract].kind == "library" {
+        let v: Vec<str> = []
+        for t in p { let s = c.t.loc(t) == LS; v.push("${c.lib_name(a, t, if s { 1 } else { 0 })?}${if s { " storage" } else { "" }}") }
+        return "$n(${std.text.join(v, ",")})"
+    } } }
+    "$n(${c.canon_list(a, p)?})"
+}
+/// A library's function that runs by delegatecall when it is named through its library or attached to a value.
+pub fn linked(a: Ast, k: u64) -> bool {
+    if k >= GETTER { return false }
+    let f = a.fns[k]
+    f.contract != NONE && (f.vis == "public" || f.vis == "external") && a.contracts[f.contract].kind == "library"
+}
+pub fn C.selector(mut c: C, a: Ast, k: u64) -> uint.U256 fails { Err } { hash4(c.signature(a, k)?) }
+
+fn builtin_name(s: str) -> Option<Mg> {
+    if s == "msg" { .Some(Mg.Msg) } else if s == "block" { .Some(Mg.Block) } else if s == "tx" { .Some(Mg.Tx) } else if s == "abi" { .Some(Mg.Abi) }
+    else if s == "keccak256" { .Some(Mg.Keccak) } else if s == "sha256" { .Some(Mg.Sha256) } else if s == "ripemd160" { .Some(Mg.Ripemd) } else if s == "ecrecover" { .Some(Mg.Ecrecover) }
+    else if s == "addmod" { .Some(Mg.AddMod) } else if s == "mulmod" { .Some(Mg.MulMod) } else if s == "require" { .Some(Mg.Require) } else if s == "assert" { .Some(Mg.Assert) }
+    else if s == "revert" { .Some(Mg.Revert) } else if s == "blockhash" { .Some(Mg.BlockHash) } else if s == "blobhash" { .Some(Mg.BlobHash) } else if s == "gasleft" { .Some(Mg.GasLeft) } else if s == "selfdestruct" { .Some(Mg.SelfDestruct) }
+    else if s == "erc7201" { .Some(Mg.Erc7201) } else { .None }
+}
+fn C.fn_set(mut c: C, move cands: Vec<u64>, fixed: bool) -> Lv { let ty = c.t.set(FnSet { cands, ext: false, own: .None, fixed }); Lv.Val { v: Val { ty, w: [] } } }
+
+/// `fixed`: named through a contract (`Base.f`), so not virtual.
+fn C.decls(mut c: C, a: Ast, ds: Vec<Decl>, fixed: bool) -> Lv fails { Err } {
+    if ds.len() == 0 { return c.no<Lv>("nothing by that name")? }
+    match ds[0] {
+        .Fn { .. } => { let v: Vec<u64> = []; for d in ds { if d is .Fn { id } { if a.fns[id].kind != "modifier" { v.push(id) } } }; let u = c.distinct(a, v)?; c.fn_set(u, fixed) }
+        .Var { id } => { if a.vars[id].vis == "private" && a.vars[id].contract != c.contract { return c.wrong<Lv>("${a.vars[id].name} is private to its contract")? }; c.global(a, id)? }
+        .Contract { id } => { let t = c.t.of(Ty.Contract { id }); c.meta(t) }
+        .Struct { id } => { let t = c.t.of(Ty.Struct { id, loc: LM }); c.meta(t) }
+        .Enum { id } => { let t = c.t.of(Ty.Enum { id }); c.meta(t) }
+        .Udvt { id } => { let t = c.t.of(Ty.Udvt { id }); c.meta(t) }
+        .Event { id } => { let ty = c.t.of(Ty.Event { id }); Lv.Val { v: Val { ty, w: ds_ids(ds) } } }
+        .Error { id } => { let ty = c.t.of(Ty.Error { id }); Lv.Val { v: Val { ty, w: [] } } }
+        .Module { id } => { let ty = c.t.of(Ty.Module { id }); Lv.Val { v: Val { ty, w: [] } } }
+        .Local { .. } => c.no<Lv>("name")?
+    }
+}
+/// Overloaded events travel as the words of an Event value.
+fn ds_ids(ds: Vec<Decl>) -> Vec<u64> { let v: Vec<u64> = []; for d in ds { if d is .Event { id } { v.push(id) } }; v }
+
+/// Overrides of one another count once: the most derived, which comes first.
+fn C.distinct(mut c: C, a: Ast, cands: Vec<u64>) -> Vec<u64> fails { Err } {
+    if cands.len() < 2 { return cands.clone() }
+    let out: Vec<u64> = []
+    let keys: Vec<Vec<u64>> = []
+    for k in cands {
+        if k < GETTER { if a.fns[k].vis == "private" && a.fns[k].contract != c.contract { continue } }
+        let (p, _r, _m) = c.cand_types(a, k)?
+        let s = c.sig_key(a, p)?
+        if !keys.contains(s) { keys.push(s); out.push(k) }
+    }
+    out
+}
+fn C.global(mut c: C, a: Ast, id: u64) -> Lv fails { Err } {
+    let v = a.vars[id]
+    if v.constant {
+        let (k, f, fl, un) = (c.contract, c.file, c.floor, c.unchecked)
+        c.contract = v.contract
+        c.file = v.file
+        c.floor = c.locals.len()
+        c.unchecked = false
+        let ty = c.tn(a, v.tn, v.contract, v.file, LM)?
+        let x = c.want(a, v.init, ty)?
+        c.contract = k
+        c.file = f
+        c.floor = fl
+        c.unchecked = un
+        return Lv.Val { v: x }
+    }
+    // a literal immutable is as good as a constant
+    if c.own == CONST || !(v.immutable && v.init != NONE && literal(a, v.init)) { c.touch(a, 1)? }
+    if v.immutable {
+        let ty = c.tn(a, v.tn, v.contract, v.file, LM)?
+        if c.t.words(ty) != 1 { return c.no<Lv>("immutable function pointer")? }
+        for k in 0..c.imms.len() { if c.imms[k] == id { return Lv.Imm { k, ty } } }
+        return c.no<Lv>("immutable of another contract")?
+    }
+    let ty = c.tn(a, v.tn, v.contract, v.file, LS)?
+    let .Some(at) = c.slots.lookup(id) else { return c.no<Lv>("state variable of another contract")? }
+    let slot = c.ir.n(at.0)
+    let off = c.ir.n(at.1)
+    Lv.Stor { slot, off, ty, tr: v.transient }
+}
+fn literal(a: Ast, e: u64) -> bool { a.ex[e] is .Num { .. } | .Str { .. } | .Bool { .. } }
+/// `own` while a constant's value is checked.
+pub const CONST: u64 = NONE - 1
+/// The function being lowered reads the chain (1), changes it (2) or reads the ether sent (3): may it?
+pub fn C.touch(c: C, a: Ast, k: u64) fails { Err } {
+    if c.own == NONE { return }
+    if c.own == CONST { return c.wrong<()>("Initial value for constant variable has to be compile-time constant.")? }
+    let f = a.fns[c.own]
+    if f.kind == "modifier" { return }
+    let m = f.mutability
+    if m == "pure" { return c.wrong<()>("a pure function can't ${if k == 2 { "change" } else { "read" }} the chain's state")? }
+    if k == 2 && m == "view" { return c.wrong<()>("a view function can't change the chain's state")? }
+    if k < 3 || m == "payable" { return }
+    let library = f.contract != NONE && a.contracts[f.contract].kind == "library"
+    if f.kind == "constructor" || ((f.vis == "public" || f.vis == "external") && !library) { return c.wrong<()>("msg.value in a function that isn't payable")? }
+}
+/// What calling something declared `m` does.
+pub fn C.touch_call(c: C, a: Ast, m: str) fails { Err } { if m != "pure" { c.touch(a, if m == "view" { 1 } else { 2 })? } }
+/// The pointer `id` has been assigned.
+pub fn C.point(mut c: C, id: u64) { if c.unset.len() > 0 { c.unset.retain { x => x != id } } }
+fn C.name(mut c: C, a: Ast, s: str) -> Lv fails { Err } {
+    let i = c.locals.len()
+    while i > c.floor { i -= 1; if c.locals[i].name == s { return Lv.Var { ids: c.locals[i].v.clone(), ty: c.locals[i].ty } } }
+    if s == "this" { c.touch(a, 1)?; let x = c.ir.op0(0x30); let t = c.t.of(Ty.Contract { id: c.contract }); return val(t, x) }
+    if s == "super" { let ty = c.t.of(Ty.Super { id: c.contract }); return Lv.Val { v: Val { ty, w: [] } } }
+    let ds = a.find_path(vec_str(s), c.contract, c.file)
+    // an external function can't be named by itself, so it hides nothing
+    ds.retain { d => !(d is .Fn { id } && a.fns[id].vis == "external") }
+    if ds.len() == 0 { ds = a.find_path(vec_str(s), NONE, c.file) }
+    if ds.len() > 0 { return c.decls(a, ds, false)? }
+    if builtin_name(s) is .Some(m) { return c.magic(m, []) }
+    fail Err { msg: "Undeclared identifier: $s", at: c.at, sure: true }
+}
+fn vec_str(s: str) -> Vec<str> { let v: Vec<str> = []; v.push(s.clone()); v }
+
+/// The function that runs for `f` in the contract being compiled.
+pub fn C.virtual_of(mut c: C, a: Ast, f: u64) -> u64 fails { Err } {
+    let k = a.fns[f]
+    if k.contract == NONE || k.vis == "private" { return f }
+    if a.contracts[k.contract].kind == "library" { return f }
+    c.search(a, a.lins[c.d], f)?
+}
+/// The first implementation of `f`'s signature among these contracts.
+fn C.search(mut c: C, a: Ast, order: Vec<u64>, f: u64) -> u64 fails { Err } {
+    let (p, _r) = c.fn_types(a, f)?
+    let want = c.sig_key(a, p)?
+    for b in order {
+        for g in a.contracts[b].fns {
+            if a.fns[g].kind != a.fns[f].kind || a.fns[g].name != a.fns[f].name || a.fns[g].body == NONE || (a.fns[g].vis == "private" && g != f) { continue }
+            if g == f || a.fns[f].kind == "modifier" { return g }
+            let (q, _s) = c.fn_types(a, g)?
+            if c.sig_key(a, q)? == want { return g }
+        }
+    }
+    if c.dry { return f }
+    c.no<u64>("${a.fns[f].name} has no implementation")?
+}
+/// Parameter types, ignoring calldata against memory (an override may change it).
+fn C.sig_key(mut c: C, a: Ast, ts: Vec<u64>) -> Vec<u64> fails { Err } {
+    let out: Vec<u64> = []
+    for t in ts { out.push(if c.t.loc(t) == LC { c.t.at(t, LM) } else { t }) }
+    out
+}
+/// Queues a function for lowering and returns it in the intermediate language.
+pub fn C.ask(mut c: C, a: Ast, f: u64) -> u64 fails { Err } {
+    if a.fns[f].body == NONE && c.dry { return c.ir.func("f$f") }
+    if a.fns[f].body == NONE { return c.no<u64>("${a.fns[f].name} has no body")? }
+    if c.asked.insert(f) { c.todo.push(f) }
+    c.ir.func("f$f")
+}
+
+/// Functions attached to a value's type with `using`.
+fn C.attached(mut c: C, a: Ast, v: Val, name: str) -> Vec<u64> fails { Err } {
+    let out: Vec<u64> = []
+    for u in a.usings {
+        let here = (u.contract == NONE && u.file == c.file) || (u.contract != NONE && u.contract == c.contract) || u.global
+        if !here { continue }
+        if u.tn != NONE {
+            let loc = c.t.loc(v.ty)
+            let t = c.tn(a, u.tn, u.contract, u.file, if loc == 0 { LM } else { loc })?
+            if t != v.ty && !(t == ADDR && v.ty == PAY) && !(c.ty(v.ty) is .Lit { .. } && c.t.is_bytes(t)) && !(c.ty(v.ty) is .Rat { .. }) { continue }
+        }
+        for i in 0..u.paths.len() {
+            if u.braces && (u.ops[i] != "" || u.paths[i][u.paths[i].len() - 1] != name) { continue }
+            let ds = a.find_path(u.paths[i], u.contract, u.file)
+            if !u.braces { if ds.len() > 0 { if ds[0] is .Contract { id } { ds = a.members[id].lookup_str(name) ?? [] } } }
+            for d in ds { if d is .Fn { id } {
+                let (p, _r) = c.fn_types(a, id)?
+                if p.len() == 0 || out.contains(id) { continue }
+                if c.can(a, v.ty, p[0])? { out.push(id) }
+            } }
+        }
+    }
+    out
+}
+/// A user-defined operator for these operands.
+fn C.operator(mut c: C, a: Ast, op: str, ty: u64, n: u64) -> u64 fails { Err } {
+    for u in a.usings {
+        if !u.global || u.tn == NONE { continue }
+        for i in 0..u.paths.len() {
+            if u.ops[i] != op { continue }
+            if c.tn(a, u.tn, u.contract, u.file, LM)? != ty { continue }
+            for d in a.find_path(u.paths[i], u.contract, u.file) { if d is .Fn { id } { if a.fns[id].params.len() == n { return id } } }
+        }
+    }
+    NONE
+}
+
+// ── members and indexes ──────────────────────────────────────────────────────
+
+fn C.push_w(mut c: C, move v: Val) -> Lv { Lv.Val { v } }
+fn C.op0v(mut c: C, code: u8, ty: u64) -> Lv { let x = c.ir.op0(code); val(ty, x) }
+
+fn C.member(mut c: C, a: Ast, base: u64, name: str) -> Lv fails { Err } {
+    // `this.f.selector` reads nothing
+    if name == "selector" { if a.ex[base] is .Member { base: b, .. } { if a.ex[b] is .Name { name: n } { if n == "this" && c.own != NONE {
+        let own = c.own
+        c.own = NONE
+        let l = c.member(a, base, name)?
+        c.own = own
+        return l
+    } } } }
+    let l = c.node(a, base)?
+    let bt = c.lv_type(l)
+    // a storage place needs no load for its members
+    if bt != NONE { if c.ty(bt) is .Struct { id, loc } {
+        let v = c.read(a, l)?
+        let ms = c.members(a, id)?
+        for i in 0..ms.len() {
+            if a.vars[a.structs[id].fields[i]].name != name { continue }
+            let t = c.t.at(ms[i], loc)
+            if loc == LS {
+                c.touch(a, 1)?
+                let p = c.struct_places(a, id)?
+                let k = c.ir.n(p[i].0)
+                let slot = c.ir.op2(0x01, v.w[0], k)
+                let off = c.ir.n(p[i].1)
+                return Lv.Stor { slot, off, ty: t, tr: false }
+            }
+            if loc == LM { let k = c.ir.n(32 * i); let p = c.ir.op2(0x01, v.w[0], k); return Lv.Mem { p, ty: t } }
+            let h: u64 = 0
+            for j in 0..i { h += c.head(a, ms[j])? }
+            return c.from_calldata(a, t, v.w[0], h)?
+        }
+        let f = c.attached(a, v, name)?
+        if f.len() > 0 { return c.bound(f, v) }
+        return c.wrong<Lv>("no member $name")?
+    } }
+    let v = c.read(a, l)?
+    match c.ty(v.ty) {
+        .Module { id } => return c.decls(a, a.scopes[id].lookup_str(name) ?? [], false)?
+        .Super { id } => {
+            // everything after the current contract in the deployed contract's order
+            let order = a.lins[c.d].clone()
+            let at = order.index_of(id) ?? 0
+            let cands: Vec<u64> = []
+            for b in order[at + 1..] { for g in a.contracts[b].fns { if a.fns[g].kind == "function" && a.fns[g].name == name && a.fns[g].body != NONE && a.fns[g].vis != "private" { cands.push(g) } } }
+            return c.fn_set(move cands, true)
+        }
+        .Meta { t } => return c.type_member(a, t, name)?
+        .Info { t } => return c.type_info(a, t, name)?
+        .Magic { m } => { if !(m == Mg.Abi || (m == Mg.Msg && (name == "data" || name == "sig"))) { c.touch(a, if m == Mg.Msg && name == "value" { 3 } else { 1 })? }; return c.magic_member(m, name)? }
+        .Contract { id } => {
+            let cands: Vec<u64> = []
+            // a library's functions are only reached through its name
+            if a.contracts[id].kind != "library" { for d in a.members[id].lookup_str(name) ?? [] {
+                let k: u64 = match d { .Fn { id: f } => if a.fns[f].vis == "external" || a.fns[f].vis == "public" { f } else { NONE }, .Var { id: g } => if a.vars[g].vis == "public" { GETTER + g } else { NONE }, _ => NONE }
+                if k != NONE { cands.push(k) }
+            } }
+            cands = c.distinct(a, cands)?
+            if cands.len() > 0 { let ty = c.t.set(FnSet { cands, ext: true, own: .Some(v.clone()), fixed: true }); return Lv.Val { v: Val { ty, w: v.w.clone() } } }
+        }
+        .Fns { id } => {
+            let s = c.t.sets[id].clone()
+            // only a function that is called from outside has one: `this.f`, or `Base.f` unless it is one of the contract's own public ones
+            let seen = s.ext || (s.fixed && s.cands[0] < GETTER && (a.fns[s.cands[0]].vis == "external" || linked(a, s.cands[0]) || (a.fns[s.cands[0]].vis == "public" && a.fns[s.cands[0]].contract != c.contract)))
+            if name == "selector" && s.cands.len() == 1 && seen { let x = c.ir.lit(c.selector(a, s.cands[0])?.wrapping_shl(224)); return val(B4, x) }
+            if name == "address" && s.ext { return val(ADDR, v.w[0]) }
+        }
+        .Fe { .. } => {
+            if name == "selector" { let x = c.shift(0x1b, 224, v.w[1]); return val(B4, x) }
+            if name == "address" { return val(ADDR, v.w[0]) }
+        }
+        .Error { id } => if name == "selector" { let e = a.errors[id]; let ts = c.var_types(a, e.params, e.contract, e.file)?; let x = c.ir.lit(hash4("${e.name}(${c.canon_list(a, ts)?})").wrapping_shl(224)); return val(B4, x) }
+        .Event { id } => if name == "selector" { let x = c.ir.lit(c.event_hash(a, id)?); return val(B32, x) }
+        .Addr | .Pay => {
+            if name == "balance" || name == "codehash" || name == "code" { c.touch(a, 1)? }
+            if name == "balance" { let x = c.ir.op1(0x31, v.w[0]); return val(U256, x) }
+            if name == "codehash" { let x = c.ir.op1(0x3f, v.w[0]); return val(B32, x) }
+            if name == "code" { let ty = c.t.of(Ty.Magic { m: Mg.Static }); return Lv.Many { items: code_of(ty, v.w[0]) } }
+            if name == "call" { return c.magic(Mg.Call, v.w.clone()) }
+            if name == "staticcall" { return c.magic(Mg.Static, v.w.clone()) }
+            if name == "delegatecall" { return c.magic(Mg.Delegate, v.w.clone()) }
+            if name == "send" { return c.magic(Mg.Send, v.w.clone()) }
+            if name == "transfer" { return c.magic(Mg.Transfer, v.w.clone()) }
+        }
+        .FixB { n } => if name == "length" { let x = c.ir.n(n); return val(U8, x) }
+        .Bytes { loc } | .Str { loc } | .Arr { loc, .. } => {
+            if name == "length" {
+                if c.ty(v.ty) is .Arr { len, .. } { if len != DYN { let x = c.ir.n(len); return val(U256, x) } }
+                if loc == LC { return val(U256, v.w[1]) }
+                if loc == LM { let x = c.ir.op1(0x51, v.w[0]); return val(U256, x) }
+                c.touch(a, 1)?
+                let raw = c.ir.op1(0x54, v.w[0])
+                if c.t.is_bytes(v.ty) { c.basics(); let x = c.ir.call("sblen", vec1(raw)); return val(U256, x) }
+                return val(U256, raw)
+            }
+            if loc == LS && (name == "push" || name == "pop") {
+                let ty = c.t.of(Ty.Magic { m: if name == "push" { Mg.Push } else { Mg.Pop } })
+                let w = vec2(v.w[0], v.ty)
+                return Lv.Val { v: Val { ty, w } }
+            }
+        }
+        // `x.code` came back as a pair (marker, address)
+        .Tuple { .. } => if name == "length" && v.w.len() == 1 { let x = c.ir.op1(0x3b, v.w[0]); return val(U256, x) } else if name == "length" { return c.no<Lv>("length of a tuple")? }
+        _ => ()
+    }
+    let f = c.attached(a, v, name)?
+    if f.len() > 0 { return c.bound(f, v) }
+    c.wrong<Lv>("no member $name on ${c.show(a, v.ty)}")?
+}
+fn code_of(marker: u64, x: u64) -> Vec<Lv> { let v: Vec<Lv> = []; v.push(Lv.Val { v: Val { ty: marker, w: [] } }); v.push(val(ADDR, x)); v }
+fn C.bound(mut c: C, move cands: Vec<u64>, v: Val) -> Lv { let ty = c.t.set(FnSet { cands, ext: false, own: .Some(v.clone()), fixed: true }); Lv.Val { v: Val { ty, w: v.w.clone() } } }
+
+/// The member of type `t` whose head is `h` bytes into the calldata tuple at `base`.
+fn C.from_calldata(mut c: C, a: Ast, t: u64, base: u64, h: u64) -> Lv fails { Err } {
+    let k = c.ir.n(h)
+    let p = c.ir.op2(0x01, base, k)
+    c.calldata_at(a, t, base, p)?
+}
+fn C.calldata_at(mut c: C, a: Ast, t: u64, base: u64, p: u64) -> Lv fails { Err } {
+    if c.t.is_value(t) {
+        let _ = c.load_cd(a, t, "p")?
+        return val(t, c.ir.call("cdv$t", vec1(p)))
+    }
+    if !c.dynamic(a, t)? { return val(t, p) }
+    let _ = c.load(a, t, "b", "p")?
+    let x = c.ir.call("cdr$t", vec2(base, p))
+    if c.t.words(t) == 1 { return val(t, x) }
+    let vars = vec2(c.ir.fresh(), c.ir.fresh())
+    let w = vec2(c.ir.v(vars[0]), c.ir.v(vars[1]))
+    for id in vars { let _ = c.ir.frozen.insert(id) }
+    c.ir.st(S.Let { vars, x })
+    Lv.Val { v: Val { ty: t, w } }
+}
+fn C.type_member(mut c: C, a: Ast, t: u64, name: str) -> Lv fails { Err } {
+    match c.ty(t) {
+        .Contract { id } => {
+            let ds = a.members[id].lookup_str(name) ?? []
+            if ds.len() == 0 { return c.wrong<Lv>("no member $name")? }
+            // inside the hierarchy a function named through its contract is that function, not an override
+            if ds[0] is .Fn { .. } { if a.contracts[id].kind == "interface" || !(a.contracts[id].kind == "library" || a.lins[c.contract_or_d()].contains(id)) {
+                let v: Vec<u64> = []
+                for d in ds { if d is .Fn { id: f } { if a.fns[f].vis == "public" || a.fns[f].vis == "external" { v.push(f) } } }
+                if v.len() == 0 { return c.wrong<Lv>("no member $name that can be seen here")? }
+                let ty = c.t.set(FnSet { cands: v, ext: true, own: .None, fixed: true })
+                return Lv.Val { v: Val { ty, w: [] } }
+            } }
+            c.decls(a, ds, true)?
+        }
+        .Enum { id } => {
+            let i = a.enums[id].items.index_of(name) catch { _ => return c.wrong<Lv>("no member $name")? }
+            val(t, c.ir.n(i))
+        }
+        .Udvt { .. } => if name == "wrap" { c.magic(Mg.Wrap, vec1(t)) } else if name == "unwrap" { c.magic(Mg.Unwrap, vec1(t)) } else { c.wrong<Lv>("no member $name")? }
+        .Bytes { .. } | .Str { .. } => if name == "concat" { c.magic(Mg.Concat, vec1(t)) } else { c.wrong<Lv>("no member $name")? }
+        _ => c.wrong<Lv>("no member $name")?
+    }
+}
+fn C.contract_or_d(c: C) -> u64 { if c.contract == NONE { c.d } else { c.contract } }
+fn C.type_info(mut c: C, a: Ast, t: u64, name: str) -> Lv fails { Err } {
+    match c.ty(t) {
+        .Uint { bits } => if name == "max" { return val(t, c.ir.lit(low_mask(bits))) } else if name == "min" { return val(t, c.ir.n(0)) }
+        .Int { bits } => if name == "max" { return val(t, c.ir.lit(low_mask(bits - 1))) } else if name == "min" { return val(t, c.ir.lit(low_mask(bits - 1).bit_not())) }
+        .Enum { id } => if name == "max" { return val(t, c.ir.n(a.enums[id].items.len() - 1)) } else if name == "min" { return val(t, c.ir.n(0)) }
+        .Contract { id } => {
+            if name == "name" { c.t.lits.push(std.bytes.of_str(a.contracts[id].name)); let k = c.t.lits.len() - 1; let ty = c.t.of(Ty.Lit { id: k }); return Lv.Val { v: Val { ty, w: [] } } }
+            if name == "interfaceId" {
+                let x = uint.U256.ZERO
+                for f in a.contracts[id].fns { if a.fns[f].kind == "function" { x = x.bit_xor(c.selector(a, f)?) } }
+                return val(B4, c.ir.lit(x.wrapping_shl(224)))
+            }
+            if name == "creationCode" || name == "runtimeCode" {
+                let k = c.object(id, name == "creationCode")
+                c.basics()
+                let size = c.ir.x(X.Size { obj: k })
+                let w = c.ir.n(32)
+                let room = c.ir.op2(0x01, size, w)
+                let p0 = c.ir.call("alloc", vec1(room))
+                let p = c.ir.tmp(p0)
+                c.ir.do_op(0x52, vec2(p, size))
+                let to = c.ir.op2(0x01, p, w)
+                let from = c.ir.x(X.Offset { obj: k })
+                c.ir.do_op(0x39, vec3(to, from, size))
+                return val(BYTES, p)
+            }
+        }
+        _ => ()
+    }
+    c.no<Lv>("type(...).$name")?
+}
+/// The number of an embedded contract's code in this object.
+pub fn C.object(mut c: C, id: u64, creation: bool) -> u64 {
+    for i in 0..c.objs.len() { if c.objs[i] == (id, creation) { return i } }
+    c.objs.push((id, creation))
+    c.objs.len() - 1
+}
+fn C.magic_member(mut c: C, m: Mg, n: str) -> Lv fails { Err } {
+    match m {
+        .Msg => {
+            if n == "sender" { return c.op0v(0x33, ADDR) }
+            if n == "value" { return c.op0v(0x34, U256) }
+            if n == "data" { let z = c.ir.n(0); let s = c.ir.op0(0x36); return Lv.Val { v: Val { ty: CBYTES, w: vec2(z, s) } } }
+            if n == "sig" { let z = c.ir.n(0); let x = c.ir.op1(0x35, z); let h = c.ir.lit(high_mask(4)); return val(B4, c.ir.op2(0x16, x, h)) }
+        }
+        .Tx => { if n == "origin" { return c.op0v(0x32, ADDR) }; if n == "gasprice" { return c.op0v(0x3a, U256) } }
+        .Block => {
+            if n == "coinbase" { return c.op0v(0x41, PAY) }
+            let code: u8 = if n == "timestamp" { 0x42 } else if n == "number" { 0x43 } else if n == "prevrandao" || n == "difficulty" { 0x44 } else if n == "gaslimit" { 0x45 } else if n == "chainid" { 0x46 } else if n == "basefee" { 0x48 } else if n == "blobbasefee" { 0x4a } else { 0 }
+            if code != 0 { return c.op0v(code, U256) }
+        }
+        .Abi => {
+            let k = if n == "encode" { Mg.Encode } else if n == "encodePacked" { Mg.EncodePacked } else if n == "encodeWithSelector" { Mg.EncodeSel } else if n == "encodeWithSignature" { Mg.EncodeSig } else if n == "encodeCall" { Mg.EncodeCall } else if n == "decode" { Mg.Decode } else { return c.wrong<Lv>("abi.$n")? }
+            return c.magic(k, [])
+        }
+        _ => ()
+    }
+    c.wrong<Lv>("no member $n")?
+}
+
+fn C.index(mut c: C, a: Ast, base: u64, key: u64) -> Lv fails { Err } {
+    let v = c.e(a, base)?
+    let m = c.mark()
+    if c.t.loc(v.ty) == LS { c.touch(a, 1)? }
+    if c.ty(v.ty) is .Meta { t } {
+        // a fixed array type written as an expression: `uint[2]`
+        let n = c.const_len(a, key, c.contract, c.file)?
+        let e = c.t.at(t, 0)
+        let ty = c.t.of(Ty.Arr { elem: e, len: n, loc: LM })
+        return c.meta(ty)
+    }
+    c.basics()
+    if c.ty(v.ty) is .Map { k, v: value } {
+        let kv = c.e(a, key)?
+        let w = v.w.clone()
+        c.pin(mut w, m)
+        let slot = if c.t.is_bytes(k) {
+            if c.t.is_bytes(kv.ty) && c.t.loc(kv.ty) == LC { c.ir.call("mapc", vec3(w[0], kv.w[0], kv.w[1])) } else { let kk = c.conv(a, kv, c.t.at(k, LM), false)?; c.ir.call("mapm", vec2(w[0], kk.w[0])) }
+        } else { let kk = c.conv(a, kv, k, false)?; c.ir.call("mapv", vec2(w[0], kk.w[0])) }
+        let ty = c.t.at(value, LS)
+        let off = c.ir.n(0)
+        return Lv.Stor { slot, off, ty, tr: false }
+    }
+    let i0 = c.word(a, key, U256)?
+    let w = v.w.clone()
+    c.pin(mut w, m)
+    if c.ty(v.ty) is .FixB { n } {
+        let i = c.ir.tmp(i0)
+        let k = c.ir.n(n)
+        let ok = c.ir.op2(0x10, i, k)
+        let no = c.ir.not(ok)
+        c.ir.st(S.PanicIf { c: no, code: 0x32 })
+        let b = c.ir.op2(0x1a, i, w[0])
+        let t = c.t.of(Ty.FixB { n: 1 })
+        return val(t, c.shift(0x1b, 248, b))
+    }
+    let loc = c.t.loc(v.ty)
+    if c.t.is_bytes(v.ty) {
+        if loc == LS { return Lv.SByte { slot: w[0], i: i0 } }
+        if c.need("idxb") { c.yul("function idxbm(p, i) -> q { panic_if(iszero(lt(i, mload(p))), 0x32) q := add(add(p, 32), i) } function idxbc(o, n, i) -> r { panic_if(iszero(lt(i, n)), 0x32) r := and(calldataload(add(o, i)), shl(248, 0xff)) }") }
+        if loc == LM { return Lv.Byte { p: c.ir.call("idxbm", vec2(w[0], i0)) } }
+        let t = c.t.of(Ty.FixB { n: 1 })
+        return val(t, c.ir.call("idxbc", vec3(w[0], w[1], i0)))
+    }
+    let .Arr { elem, len, .. } = c.ty(v.ty) else { return c.wrong<Lv>("indexing ${c.show(a, v.ty)}")? }
+    let t = c.t.at(elem, loc)
+    if loc == LS { return c.elem_place(a, v.ty, w[0], i0, true)? }
+    if loc == LM {
+        let name = "idxm${if len == DYN { "" } else { "$len" }}"
+        if c.need(name) { c.yul("function $name(p, i) -> q { panic_if(iszero(lt(i, ${if len == DYN { "mload(p)" } else { "$len" }})), 0x32) q := add(p, mul(add(i, ${if len == DYN { 1u64 } else { 0u64 }}), 32)) }") }
+        return Lv.Mem { p: c.ir.call(name, vec2(w[0], i0)), ty: t }
+    }
+    let size = c.head(a, elem)?
+    if c.need("idxc$size") { c.yul("function idxc$size(o, n, i) -> p { panic_if(iszero(lt(i, n)), 0x32) p := add(o, mul(i, $size)) }") }
+    let n = if len == DYN { w[1] } else { c.ir.n(len) }
+    let base_x = c.ir.tmp(w[0])
+    let p = c.ir.call("idxc$size", vec3(base_x, n, i0))
+    c.calldata_at(a, t, base_x, p)?
+}
+/// Element `i` of a storage array.
+fn C.elem_place(mut c: C, a: Ast, ty: u64, slot0: u64, i0: u64, check: bool) -> Lv fails { Err } {
+    let .Arr { elem, len, .. } = c.ty(ty) else { return c.no<Lv>("array")? }
+    let t = c.t.at(elem, LS)
+    let slot = c.ir.tmp(slot0)
+    let i = c.ir.tmp(i0)
+    if check {
+        let n = if len == DYN { c.ir.op1(0x54, slot) } else { c.ir.n(len) }
+        let ok = c.ir.op2(0x10, i, n)
+        let no = c.ir.not(ok)
+        c.ir.st(S.PanicIf { c: no, code: 0x32 })
+    }
+    c.basics()
+    let d = if len == DYN { c.ir.call("hash1", vec1(slot)) } else { slot }
+    let zero = c.ir.n(0)
+    if c.t.is_value(elem) {
+        let b = c.bytes(a, elem)?
+        let per = 32 / b
+        if per == 1 { return Lv.Stor { slot: c.ir.op2(0x01, d, i), off: zero, ty: t, tr: false } }
+        let k = c.ir.n(per)
+        let q = c.ir.op2(0x04, i, k)
+        let r = c.ir.op2(0x06, i, k)
+        let bn = c.ir.n(b)
+        return Lv.Stor { slot: c.ir.op2(0x01, d, q), off: c.ir.op2(0x02, r, bn), ty: t, tr: false }
+    }
+    let n = c.ir.n(c.slot_count(a, elem)?)
+    let q = c.ir.op2(0x02, i, n)
+    Lv.Stor { slot: c.ir.op2(0x01, d, q), off: zero, ty: t, tr: false }
+}
+
+// ── expressions ──────────────────────────────────────────────────────────────
+
+pub fn C.node(mut c: C, a: Ast, id: u64) -> Lv fails { Err } {
+    let was = c.at
+    c.at = a.ex_at[id]
+    let r = c.node2(a, id)?
+    c.at = was
+    r
+}
+fn C.node2(mut c: C, a: Ast, id: u64) -> Lv fails { Err } {
+    match a.ex[id] {
+        .Num { text, unit } => Lv.Val { v: c.number(text, unit)? }
+        .Str { s, .. } => { c.t.lits.push(s.clone()); let k = c.t.lits.len() - 1; let ty = c.t.of(Ty.Lit { id: k }); Lv.Val { v: Val { ty, w: [] } } }
+        .Bool { v } => val(BOOL, c.ir.n(if v { 1 } else { 0 }))
+        .Name { name } => c.name(a, name)?
+        .Member { base, name } => c.member(a, base, name)?
+        .Index { base, key } => c.index(a, base, key)?
+        .Slice { base, from, to } => {
+            let v = c.e(a, base)?
+            let m = c.mark()
+            if c.t.loc(v.ty) != LC || v.w.len() != 2 { return c.wrong<Lv>("slicing something that isn't dynamic calldata")? }
+            let x = if from == NONE { c.ir.n(0) } else { c.word(a, from, U256)? }
+            let m2 = c.mark()
+            let y = if to == NONE { v.w[1] } else { c.word(a, to, U256)? }
+            let xs = vec1(x)
+            c.pin(mut xs, m2)
+            let w = v.w.clone()
+            c.pin(mut w, m)
+            c.basics()
+            let vars = vec2(c.ir.fresh(), c.ir.fresh())
+            let r = vec2(c.ir.v(vars[0]), c.ir.v(vars[1]))
+            for i in vars { let _ = c.ir.frozen.insert(i) }
+            let args = w.clone()
+            args.push(xs[0])
+            args.push(if to == NONE { w[1] } else { y })
+            // the helper steps in bytes; other elements scale
+            if c.ty(v.ty) is .Arr { elem, .. } {
+                let size = c.head(a, elem)?
+                if c.need("slicea$size") { c.yul("function slicea$size(o, n, from, to) -> p, m { revert_if(gt(from, to)) revert_if(gt(to, n)) p := add(o, mul(from, $size)) m := sub(to, from) }") }
+                let call = c.ir.call("slicea$size", args)
+                c.ir.st(S.Let { vars, x: call })
+            } else { let call = c.ir.call("slicec", args); c.ir.st(S.Let { vars, x: call }) }
+            Lv.Val { v: Val { ty: v.ty, w: r } }
+        }
+        .Call { f, args, names } => {
+            c.pushed = []
+            let v = c.call(a, f, args, names)?
+            // `x.push()` is a place
+            if c.pushed.len() == 1 { let l = c.pushed[0].clone(); c.pushed = []; return move l }
+            Lv.Val { v }
+        }
+        .Opts { .. } => c.no<Lv>("call options without a call")?
+        .Un { op, a: x } => c.unary(a, op, x, false)?
+        .Post { op, a: x } => {
+            let place = c.node(a, x)?
+            let l = c.settle(place)
+            let old0 = c.read(a, l)?
+            let old = c.ir.tmp(old0.w[0])
+            let v = c.step(a, op, Val { ty: old0.ty, w: vec1(old) })?
+            c.write(a, l, v)?
+            val(old0.ty, old)
+        }
+        .Bin { op, a: x, b: y } => Lv.Val { v: c.binary(a, op, x, y)? }
+        .Assign { op, a: x, b: y } => c.assign(a, op, x, y, false)?
+        .Cond { c: q, a: x, b: y } => Lv.Val { v: c.ternary(a, q, x, y)? }
+        .Tuple { items } => {
+            if items.len() == 1 { return c.node(a, items[0])? }
+            let out: Vec<Lv> = []
+            let marks: Vec<Mark> = []
+            let plain = true
+            for i in items { if i == NONE { out.push(Lv.Skip); plain = false } else { out.push(c.node(a, i)?) }; marks.push(c.mark()) }
+            if plain {
+                let vals: Vec<Val> = []
+                let read_only = false
+                for l in out { if l is .Val { .. } { read_only = true } }
+                if read_only {
+                    for l in out { vals.push(c.read(a, l)?) }
+                    c.pin_all(mut vals, marks)
+                    let lvs: Vec<Lv> = []
+                    for v in move vals { lvs.push(Lv.Val { v }) }
+                    return Lv.Many { items: lvs }
+                }
+            }
+            Lv.Many { items: out }
+        }
+        .Arr { items } => {
+            let vals: Vec<Val> = []
+            let marks: Vec<Mark> = []
+            for i in items { let x = c.e(a, i)?; let loc = c.t.loc(x.ty); if loc == LS || loc == LC { x = c.conv(a, x, c.t.at(x.ty, LM), false)? }; vals.push(x); marks.push(c.mark()) }
+            c.pin_all(mut vals, marks)
+            if vals.len() == 0 { return c.wrong<Lv>("empty array literal")? }
+            let first = c.mobile(a, vals[0])?
+            let t = first.ty
+            for v in vals { if !c.can(a, v.ty, t)? { t = c.common(a, Val { ty: t, w: [] }, v)? } }
+            if !c.t.is_value(t) { t = c.t.at(t, LM) }
+            c.basics()
+            let size = c.ir.n(32 * vals.len())
+            let words: Vec<u64> = []
+            for v in vals { let x = c.conv(a, v, t, false)?; words.push(c.ir.tmp(x.w[0])) }
+            let p0 = c.ir.call("alloc", vec1(size))
+            let p = c.ir.tmp(p0)
+            for i in 0..words.len() { let k = c.ir.n(32 * i); let at = c.ir.op2(0x01, p, k); c.ir.do_op(0x52, vec2(at, words[i])) }
+            let e = c.t.at(t, 0)
+            let ty = c.t.of(Ty.Arr { elem: e, len: words.len(), loc: LM })
+            val(ty, p)
+        }
+        .New { ty } => { let t = c.tn(a, ty, c.contract, c.file, LM)?; let n = c.t.of(Ty.New { t }); Lv.Val { v: Val { ty: n, w: [] } } }
+        .Type { ty } => { let t = c.tn(a, ty, c.contract, c.file, LM)?; c.meta(t) }
+        .TypeOf { ty } => { let library: u64 = match a.tn[ty] { .Path { names } => { let ds = a.find_path(names, c.contract, c.file); if ds.len() == 0 { NONE } else { match ds[0] { .Contract { id } => id, _ => NONE } } }, _ => NONE }; let t = if library != NONE { c.t.of(Ty.Contract { id: library }) } else { c.tn(a, ty, c.contract, c.file, LM)? }; let i = c.t.of(Ty.Info { t }); Lv.Val { v: Val { ty: i, w: [] } } }
+    }
+}
+fn C.step(mut c: C, a: Ast, op: str, v: Val) -> Val fails { Err } {
+    let one = c.ir.n(1)
+    c.arith(a, if op == "++" { "+" } else { "-" }, Val { ty: v.ty, w: v.w.clone() }, Val { ty: v.ty, w: vec1(one) })?
+}
+fn C.unary(mut c: C, a: Ast, op: str, x: u64, quiet: bool) -> Lv fails { Err } {
+    if op == "++" || op == "--" {
+        let place = c.node(a, x)?
+        let l = c.settle(place)
+        let old = c.read(a, l)?
+        let v = c.step(a, op, old)?
+        let n = if quiet { v.w[0] } else { c.ir.tmp(v.w[0]) }
+        c.write(a, l, Val { ty: v.ty, w: vec1(n) })?
+        return val(v.ty, n)
+    }
+    if op == "delete" {
+        let l = c.node(a, x)?
+        if l is .Stor { slot, ty, .. } { if !c.t.is_value(ty) { c.touch(a, 2)?; let f = c.clear(a, ty)?; let k = c.ir.call(f, vec1(slot)); c.ir.st(S.Do { x: k }); let z = c.t.tuple([]); return Lv.Val { v: Val { ty: z, w: [] } } } }
+        let t = match l { .Byte { .. } | .SByte { .. } => c.t.of(Ty.FixB { n: 1 }), _ => c.lv_type(l) }
+        if c.ty(t) is .Udvt { .. } { return c.wrong<Lv>("delete on ${c.show(a, t)}")? }
+        let z = c.zero(a, t)?
+        c.write(a, l, z)?
+        let e = c.t.tuple([])
+        return Lv.Val { v: Val { ty: e, w: [] } }
+    }
+    let v = c.e(a, x)?
+    if op == "!" { let b = c.conv(a, v, BOOL, false)?; return val(BOOL, c.ir.not(b.w[0])) }
+    if c.ty(v.ty) is .Rat { id } {
+        let r = c.t.rats[id]
+        if op == "-" { return Lv.Val { v: Val { ty: c.t.rat(Rat { neg: !r.neg && !r.num.is_zero(), hex: 0, ..r }), w: [] } } }
+        if !r.is_int() { return c.wrong<Lv>("~ on a fraction")? }
+        // ~n is -n - 1
+        let m = Rat.add(Rat { neg: !r.neg, hex: 0, ..r }, Rat { neg: true, num: uint.U512.ONE, den: uint.U512.ONE, hex: 0 }) catch { _ => return c.no<Lv>("big number")? }
+        return Lv.Val { v: Val { ty: c.t.rat(m), w: [] } }
+    }
+    if c.ty(v.ty) is .Udvt { .. } { let f = c.operator(a, op, v.ty, 1)?; if f != NONE { let args: Vec<Val> = []; args.push(v); return Lv.Val { v: c.internal(a, f, args)? } } }
+    if op == "~" { if !(c.ty(v.ty) is .Uint { .. } | .Int { .. } | .FixB { .. }) { return c.wrong<Lv>("~ on ${c.show(a, v.ty)}")? }; let n = c.ir.op1(0x19, v.w[0]); return val(v.ty, c.cut(a, v.ty, n)?) }
+    let .Int { bits } = c.ty(v.ty) else { return c.wrong<Lv>("- on ${c.show(a, v.ty)}")? }
+    let y = c.ir.tmp(v.w[0])
+    if !c.unchecked { let m = c.ir.lit(low_mask(bits - 1).bit_not()); let bad = c.ir.op2(0x14, y, m); c.ir.st(S.PanicIf { c: bad, code: 0x11 }) }
+    let z = c.ir.n(0)
+    let n = c.ir.op2(0x03, z, y)
+    val(v.ty, c.cut(a, v.ty, n)?)
+}
+/// a op b on two values of one integer type.
+fn C.arith(mut c: C, a: Ast, op: str, x: Val, y: Val) -> Val fails { Err } {
+    let ty = x.ty
+    let (p, q) = (x.w[0], y.w[0])
+    let (bits, signed) = match c.ty(ty) { .Uint { bits } => (bits, false), .Int { bits } => (bits, true), _ => return c.wrong<Val>("$op on ${c.show(a, ty)}")? }
+    let code: u8 = if op == "+" { 0x01 } else if op == "-" { 0x03 } else if op == "*" { 0x02 } else if op == "/" { if signed { 0x05 } else { 0x04 } } else { if signed { 0x07 } else { 0x06 } }
+    let div = op == "/" || op == "%"
+    if !signed {
+        if div {
+            if c.ir.lit_of(q) is .Some(v) { if !v.is_zero() { return c.one(ty, c.ir.op2(code, p, q)) } }
+            return c.one(ty, c.ir.x(X.Chk { op: code, a: p, b: q }))
+        }
+        if c.unchecked { let r = c.ir.op2(code, p, q); return c.one(ty, c.cut(a, ty, r)?) }
+        if c.ir.lit_of(p) is .Some(u) { if c.ir.lit_of(q) is .Some(v) {
+            // two known words: done now if it fits
+            let r: Option<uint.U256> = if op == "+" { try u.checked_add(v) } else if op == "-" { try u.checked_sub(v) } else { try u.checked_mul(v) }
+            if r is .Some(n) { if n.bit_len() <= bits { return c.one(ty, c.ir.lit(n)) } }
+        } }
+        if bits == 256 || op == "-" { return c.one(ty, c.ir.x(X.Chk { op: code, a: p, b: q })) }
+        if op == "+" || bits <= 128 { let r = c.ir.op2(code, p, q); return c.one(ty, c.ir.x(X.Max { x: r, max: low_mask(bits) })) }
+        let r = c.ir.x(X.Chk { op: code, a: p, b: q })
+        return c.one(ty, c.ir.x(X.Max { x: r, max: low_mask(bits) }))
+    }
+    if div {
+        if c.need("sdivs") { c.yul("function ndiv(a, b, m) -> r { panic_if(iszero(b), 0x12) panic_if(and(eq(a, m), iszero(not(b))), 0x11) r := sdiv(a, b) } function udiv(a, b) -> r { panic_if(iszero(b), 0x12) r := sdiv(a, b) } function nmod(a, b) -> r { panic_if(iszero(b), 0x12) r := smod(a, b) }") }
+        if op == "%" { return c.one(ty, c.ir.call("nmod", vec2(p, q))) }
+        if c.unchecked { let r = c.ir.call("udiv", vec2(p, q)); return c.one(ty, c.cut(a, ty, r)?) }
+        let m = c.ir.lit(low_mask(bits - 1).bit_not())
+        return c.one(ty, c.ir.call("ndiv", vec3(p, q, m)))
+    }
+    if c.unchecked { let r = c.ir.op2(code, p, q); return c.one(ty, c.cut(a, ty, r)?) }
+    let name = "${if op == "+" { "sadd" } else if op == "-" { "ssub" } else { "smul" }}$bits"
+    if c.need(name) {
+        let small = if bits < 256 { "panic_if(iszero(eq(r, signextend(${bits / 8 - 1}, r))), 0x11)" } else { "" }
+        let body = if op == "+" { if bits < 256 { "r := add(a, b)" } else { "r := add(a, b) panic_if(iszero(eq(slt(b, 0), slt(r, a))), 0x11)" } }
+            else if op == "-" { if bits < 256 { "r := sub(a, b)" } else { "r := sub(a, b) panic_if(iszero(eq(sgt(b, 0), slt(r, a))), 0x11)" } }
+            else { "r := mul(a, b) if a { panic_if(or(iszero(eq(sdiv(r, a), b)), and(iszero(not(a)), eq(b, shl(255, 1)))), 0x11) }" }
+        c.yul("function $name(a, b) -> r { $body $small }")
+    }
+    c.one(ty, c.ir.call(name, vec2(p, q)))
+}
+fn yes(b: bool) -> u64 { if b { 1 } else { 0 } }
+fn C.rat_op(mut c: C, op: str, x: Rat, y: Rat) -> Val fails { Err } {
+    let k = Rat.cmp(x, y)
+    let b: u64 = if op == "==" { yes(k == 0) } else if op == "!=" { yes(k != 0) } else if op == "<" { yes(k < 0) } else if op == ">" { yes(k > 0) } else if op == "<=" { yes(k <= 0) } else if op == ">=" { yes(k >= 0) } else { 9 }
+    if b != 9 { return c.one(BOOL, c.ir.n(b)) }
+    let zero = Rat.int(uint.U512.ZERO)
+    let r: Option<Rat> = if op == "+" { try Rat.add(x, y) } else if op == "-" { try Rat.add(x, Rat { neg: !y.neg, ..y }) } else if op == "*" { try Rat.mul(x, y) }
+        else if op == "/" { if y.num.is_zero() { .None } else { try Rat.mul(x, Rat { neg: y.neg, num: y.den, den: y.num, hex: 0 }) } }
+        else if op == "**" {
+            if !y.is_int() || y.num.bit_len() > 12 { .None } else if y.neg { let p: Option<Rat> = try pow_rat(x, y.num.low_u64()); match p { .Some(q) => .Some(Rat { neg: q.neg, num: q.den, den: q.num, hex: 0 }), .None => .None } } else { try pow_rat(x, y.num.low_u64()) }
+        }
+        else if !x.is_int() || !y.is_int() || (x.neg && op != "<<" && op != "%") || y.neg { .None }
+        else if op == "%" { if y.num.is_zero() { .None } else { .Some(Rat { neg: x.neg, num: x.num.rem(y.num) ?? zero.num, den: x.den, hex: 0 }.fix()) } }
+        else if op == "&" { .Some(Rat.int(x.num.bit_and(y.num))) } else if op == "|" { .Some(Rat.int(x.num.bit_or(y.num))) } else if op == "^" { .Some(Rat.int(x.num.bit_xor(y.num))) }
+        else if y.num.bit_len() > 9 { .None }
+        else if op == "<<" { match pow_rat(Rat.int(uint.U512.from_u64(2)), y.num.low_u64()) catch { _ => return c.no<Val>("big number")? } { p => try Rat.mul(x, p) } }
+        else if op == ">>" { .Some(Rat.int(x.num.wrapping_shr(y.num.low_u64()))) }
+        else { .None }
+    match r { .Some(v) => Val { ty: c.t.rat(v.fix()), w: [] }, .None => c.no<Val>("constant $op")? }
+}
+fn C.binary(mut c: C, a: Ast, op: str, i: u64, j: u64) -> Val fails { Err } {
+    if op == "&&" || op == "||" {
+        let x = c.word(a, i, BOOL)?
+        let m = c.mark()
+        let was = c.ir.open()
+        let left = c.unset.clone()
+        let y = c.word(a, j, BOOL)?
+        c.also(left)
+        if c.ir.tick == m.tick {
+            let _ = c.ir.close(was)
+            return c.one(BOOL, c.ir.x(if op == "&&" { X.And { a: x, b: y } } else { X.Or { a: x, b: y } }))
+        }
+        // the right side does things: only when it is reached
+        let id = c.ir.fresh()
+        c.ir.set1(id, y)
+        let b = c.ir.close(was)
+        c.ir.st(S.Let { vars: vec1(id), x })
+        let v = c.ir.v(id)
+        let q = if op == "&&" { v } else { c.ir.not(v) }
+        c.ir.st(S.If { c: q, a: b, b: NONE })
+        return c.one(BOOL, c.ir.v(id))
+    }
+    if c.overloaded(a, op, j)? { let vals = c.many(a, vec2(i, j))?; return c.binary_vals(a, op, vals[0], vals[1])? }
+    // the right side first: Solidity leaves the order open, and this is the one solc's default pipeline has
+    let vals = c.many(a, vec2(j, i))?
+    c.binary_vals(a, op, vals[1], vals[0])?
+}
+/// Is `op` a function of the user's own for the type of expression `j`? Its arguments go left to right, like any call's.
+fn C.overloaded(mut c: C, a: Ast, op: str, j: u64) -> bool fails { Err } {
+    let any = false
+    for u in a.usings { if u.ops.contains(op) { any = true } }
+    if !any { return false }
+    // only to learn the type: what this emits is dropped
+    let unset = c.unset.clone()
+    let was = c.ir.open()
+    let y = c.e(a, j)?
+    let _ = c.ir.close(was)
+    c.unset = unset
+    c.ty(y.ty) is .Udvt { .. }
+}
+fn C.binary_vals(mut c: C, a: Ast, op: str, x: Val, y: Val) -> Val fails { Err } {
+    if c.ty(x.ty) is .Rat { id } { if c.ty(y.ty) is .Rat { id: k } { let (p, q) = (c.t.rats[id], c.t.rats[k]); return c.rat_op(op, p, q)? } }
+    if op == "<<" || op == ">>" || op == "**" {
+        // the left type decides; a literal on the left counts as 256 bits
+        let l = if c.ty(x.ty) is .Rat { id } { let neg = c.t.rats[id].neg; c.conv(a, x, if neg { I256 } else { U256 }, false)? } else { x.clone() }
+        let r = c.mobile(a, y)?
+        if !(c.ty(r.ty) is .Uint { .. }) { return c.wrong<Val>("$op by ${c.show(a, y.ty)}")? }
+        let signed = c.ty(l.ty) is .Int { .. }
+        if !(c.ty(l.ty) is .Uint { .. } | .Int { .. }) && (op == "**" || !(c.ty(l.ty) is .FixB { .. })) { return c.wrong<Val>("$op on ${c.show(a, x.ty)}")? }
+        if op == "<<" { let v = c.ir.op2(0x1b, r.w[0], l.w[0]); return c.one(l.ty, c.cut(a, l.ty, v)?) }
+        if op == ">>" { let v = c.ir.op2(if signed { 0x1d } else { 0x1c }, r.w[0], l.w[0]); return c.one(l.ty, c.cut(a, l.ty, v)?) }
+        if c.unchecked { let v = c.ir.op2(0x0a, l.w[0], r.w[0]); return c.one(l.ty, c.cut(a, l.ty, v)?) }
+        let .Uint { bits } = c.ty(l.ty) else { return c.no<Val>("checked ** on a signed number")? }
+        if c.ir.lit_of(l.w[0]) is .Some(b) { if b.gt(uint.U256.ONE) {
+            // a known base: only the exponent needs a check
+            let top: u64 = 0
+            let p = uint.U512.ONE
+            while true { let n = p.checked_mul(uint.U512.from_u256(b)) ?? uint.U512.MAX; if n.bit_len() > bits { break }; p = n; top += 1 }
+            let e = c.ir.tmp(r.w[0])
+            let t = c.ir.n(top)
+            let bad = c.ir.op2(0x11, e, t)
+            c.ir.st(S.PanicIf { c: bad, code: 0x11 })
+            return c.one(l.ty, c.ir.op2(0x0a, l.w[0], e))
+        } }
+        c.basics()
+        let m = c.ir.lit(low_mask(bits))
+        return c.one(l.ty, c.ir.call("expu", vec3(l.w[0], r.w[0], m)))
+    }
+    if c.ty(x.ty) is .Udvt { .. } { if x.ty == y.ty { let f = c.operator(a, op, x.ty, 2)?; if f != NONE { let args: Vec<Val> = []; args.push(x.clone()); args.push(y.clone()); return c.internal(a, f, args)? } } }
+    let t = c.common(a, x, y)?
+    let p = c.conv(a, x, t, false)?
+    let q = c.conv(a, y, t, false)?
+    if op == "==" || op == "!=" {
+        if p.w.len() == 2 {
+            let u = c.ir.op2(0x14, p.w[0], q.w[0])
+            let v = c.ir.op2(0x14, p.w[1], q.w[1])
+            let r = c.ir.op2(0x16, u, v)
+            return c.one(BOOL, if op == "==" { r } else { c.ir.not(r) })
+        }
+        if !c.t.is_value(t) || c.ty(t) is .Udvt { .. } { return c.wrong<Val>("comparing ${c.show(a, t)}")? }
+        let r = c.ir.op2(0x14, p.w[0], q.w[0])
+        return c.one(BOOL, if op == "==" { r } else { c.ir.not(r) })
+    }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" {
+        if c.ty(t) is .Bool | .Udvt { .. } || !c.t.is_value(t) { return c.wrong<Val>("$op on ${c.show(a, t)}")? }
+        let signed = c.ty(t) is .Int { .. }
+        let less = op == "<" || op == ">="
+        let code: u8 = if less { if signed { 0x12 } else { 0x10 } } else { if signed { 0x13 } else { 0x11 } }
+        let r = c.ir.op2(code, p.w[0], q.w[0])
+        return c.one(BOOL, if op == "<" || op == ">" { r } else { c.ir.not(r) })
+    }
+    if op == "&" || op == "|" || op == "^" {
+        if !(c.ty(t) is .Uint { .. } | .Int { .. } | .FixB { .. }) { return c.wrong<Val>("$op on ${c.show(a, t)}")? }
+        return c.one(t, c.ir.op2(if op == "&" { 0x16 } else if op == "|" { 0x17 } else { 0x18 }, p.w[0], q.w[0]))
+    }
+    c.arith(a, op, p, q)?
+}
+fn C.assign(mut c: C, a: Ast, op: str, i: u64, j: u64, quiet: bool) -> Lv fails { Err } {
+    let v = c.e(a, j)?
+    let m = c.mark()
+    let place = c.node(a, i)?
+    let w = v.w.clone()
+    c.pin(mut w, m)
+    let r = Val { ty: v.ty, w }
+    if op == "" {
+        if place is .Many { .. } { let l = c.settle(place); c.write(a, l, r)?; return Lv.Val { v: r } }
+        let ty = c.lv_type(place)
+        if ty != NONE { if c.t.is_value(ty) || c.t.loc(ty) == LM {
+            let x = c.conv(a, r, ty, false)?
+            let t: Vec<u64> = []
+            // the value is the assignment's own result, so keep it
+            for k in x.w { t.push(if quiet || c.ir.simple(k) { k } else { c.ir.tmp(k) }) }
+            let kept = Val { ty, w: t }
+            c.write(a, place, kept)?
+            return Lv.Val { v: kept }
+        } }
+        c.write(a, place, r)?
+        return place
+    }
+    let l = c.settle(place)
+    let old = c.read(a, l)?
+    let shift = op == "<<" || op == ">>" || op == "**"
+    let rhs = if shift { r } else { c.conv(a, r, old.ty, false)? }
+    let n = c.binary_vals(a, op, old, rhs)?
+    let x = if quiet { n.w[0] } else { c.ir.tmp(n.w[0]) }
+    let out = Val { ty: n.ty, w: vec1(x) }
+    c.write(a, l, out)?
+    Lv.Val { v: out }
+}
+fn C.common_tuple(mut c: C, a: Ast, x: u64, y: u64) -> u64 fails { Err } {
+    let .Tuple { id: i } = c.ty(x) else { return x }
+    let .Tuple { id: j } = c.ty(y) else { return x }
+    let (p, q) = (c.t.tuples[i].clone(), c.t.tuples[j].clone())
+    if p.len() != q.len() { return c.wrong<u64>("tuples of different sizes")? }
+    let out: Vec<u64> = []
+    for k in 0..p.len() { out.push(c.common(a, Val { ty: p[k], w: [] }, Val { ty: q[k], w: [] })?) }
+    c.t.tuple(out)
+}
+fn C.ternary(mut c: C, a: Ast, q: u64, i: u64, j: u64) -> Val fails { Err } {
+    let k = c.word(a, q, BOOL)?
+    let cond = c.ir.tmp(k)
+    let was = c.ir.open()
+    let start = c.unset.clone()
+    let x = c.e(a, i)?
+    let after = c.unset.clone()
+    c.unset = start
+    let bx = c.ir.close(was)
+    let was2 = c.ir.open()
+    let y = c.e(a, j)?
+    c.also(after)
+    let by = c.ir.close(was2)
+    let t = if c.ty(x.ty) is .Tuple { .. } { c.common_tuple(a, x.ty, y.ty)? } else { let mx = c.mobile_type(a, x)?; let my = c.mobile_type(a, y)?; c.common(a, Val { ty: mx, w: [] }, Val { ty: my, w: [] })? }
+    let n = c.t.words(t)
+    let vars: Vec<u64> = []
+    for _i in 0..n { vars.push(c.ir.fresh()) }
+    c.ir.st(S.Let { vars: vars.clone(), x: NONE })
+    for side in 0..2u64 {
+        let b = if side == 0 { bx } else { by }
+        let v = if side == 0 { x.clone() } else { y.clone() }
+        let keep = c.ir.cur
+        c.ir.cur = b
+        let r = c.conv(a, v, t, false)?
+        let s: Vec<u64> = []
+        for w in r.w { s.push(if n > 1 { c.ir.tmp(w) } else { w }) }
+        for i2 in 0..n { c.ir.set1(vars[i2], s[i2]) }
+        c.ir.cur = keep
+    }
+    c.ir.st(S.If { c: cond, a: bx, b: by })
+    let w: Vec<u64> = []
+    for v in vars { let _ = c.ir.frozen.insert(v); w.push(c.ir.v(v)) }
+    Val { ty: t, w }
+}
+/// `mobile`, for its type alone. A string literal becomes memory; nothing is emitted for it here.
+fn C.mobile_type(mut c: C, a: Ast, v: Val) -> u64 fails { Err } { if c.ty(v.ty) is .Lit { .. } { return STR }; c.mobile(a, v)?.ty }

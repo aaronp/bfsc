@@ -1,0 +1,524 @@
+namespace bfsc
+
+// Code generation. A variable has a stack slot; if DUP or SWAP can't reach it, the function is generated again with
+// that variable in memory instead, at a fixed address in a frame below the heap.
+
+/// links: which library's address goes where
+pub struct Object { code: Vec<u8>, imms: Vec<(u64, u64)>, links: Vec<(u64, u64)> }
+pub fn Object.none() -> Object { Object { code: [], imms: [], links: [] } }
+
+struct Gen {
+    code: Vec<u8>, labels: Vec<u64>, fixes: Vec<(u64, u64)>, h: u64
+    pos: Vec<u64>, spill: Vec<bool>, mem: Vec<u64>, again: bool
+    exits: Vec<(u64, u64, bool)>, fn_label: Vec<u64>, uses: Vec<u64>, small: Vec<bool>, queue: Vec<u64>, active: Vec<bool>
+    panics: Vec<(u64, u64)>, nope: u64, imms: Vec<(u64, u64)>, heap: u64, sizes: Vec<u64>, data: Vec<(u64, u64)>
+    calls: Vec<(u64, u64)>, me: u64, links: Vec<(u64, u64)>
+}
+
+fn Gen.op(mut g: Gen, b: u8) { g.code.push(b) }
+fn Gen.push_be(mut g: Gen, v: uint.U256) {
+    let b = v.to_be_bytes()
+    let n = v.byte_len()
+    g.op((0x5f + n).to_u8())
+    for i in 32 - n..32 { g.op(b[i]) }
+}
+fn Gen.push(mut g: Gen, v: uint.U256) {
+    g.h += 1
+    let n = v.byte_len()
+    if n > 4 {
+        let inv = v.bit_not()
+        if inv.byte_len() + 1 < n { g.push_be(inv); g.op(0x19); return }
+        let z = v.trailing_zeros() / 8 * 8
+        if z >= 32 { g.push_be(v.wrapping_shr(z)); g.push_be(w(z)); g.op(0x1b); return }
+        // 2^k - 1
+        if n > 5 && v.wrapping_add(uint.U256.ONE).is_power_of_two() {
+            g.op(0x5f); g.op(0x19); g.push_be(w(256 - v.bit_len())); g.op(0x1c)
+            return
+        }
+    }
+    g.push_be(v)
+}
+fn Gen.num(mut g: Gen, v: u64) { g.push(w(v)) }
+fn Gen.label(mut g: Gen) -> u64 { g.labels.push(NONE); g.labels.len() - 1 }
+fn Gen.place(mut g: Gen, l: u64) { g.labels[l] = g.code.len(); g.op(0x5b) }
+fn Gen.ref(mut g: Gen, l: u64) { g.op(0x61); g.fixes.push((g.code.len(), l)); g.op(0); g.op(0) }
+fn Gen.jump(mut g: Gen, l: u64) { g.ref(l); g.op(0x56) }
+fn Gen.jumpi(mut g: Gen, l: u64) { g.ref(l); g.op(0x57); g.h -= 1 }
+fn Gen.pops(mut g: Gen, n: u64) { for _i in 0..n { g.op(0x50) }; g.h -= n }
+
+fn Gen.read(mut g: Gen, id: u64) {
+    if g.spill[id] { g.num(g.mem[id]); g.op(0x51); return }
+    let d = g.h - g.pos[id]
+    if d > 16 { g.spill[id] = true; g.again = true; g.op(0x5f) } else { g.op((0x7f + d).to_u8()) }
+    g.h += 1
+}
+/// Moves the top of the stack into a variable.
+fn Gen.write(mut g: Gen, id: u64) {
+    if g.spill[id] { g.num(g.mem[id]); g.op(0x52); g.h -= 2; return }
+    let d = g.h - 1 - g.pos[id]
+    if d > 16 { g.spill[id] = true; g.again = true } else if d > 0 { g.op((0x8f + d).to_u8()) }
+    g.pops(1)
+}
+/// The top `vars.len()` slots become these variables, in order.
+fn Gen.bind(mut g: Gen, vars: Vec<u64>) {
+    let n = vars.len()
+    for i in 0..n {
+        g.pos[vars[i]] = g.h - n + i
+        if g.spill[vars[i]] {
+            // the slot stays, unused
+            let d = n - i
+            if d > 16 { g.again = true } else { g.op((0x7f + d).to_u8()) }
+            g.h += 1
+            g.num(g.mem[vars[i]])
+            g.op(0x52)
+            g.h -= 2
+        }
+    }
+}
+
+fn Gen.args(mut g: Gen, ir: Ir, args: Vec<u64>) { let i = args.len(); while i > 0 { i -= 1; g.x(ir, args[i]) } }
+
+/// Leaves the expression's results on the stack.
+fn Gen.x(mut g: Gen, ir: Ir, id: u64) {
+    match ir.xs[id] {
+        .Lit { v } => g.push(v)
+        .Var { id: v } => g.read(v)
+        .Op { code, args } => { g.args(ir, args); g.op(code); g.h = g.h - args.len() + results(code) }
+        .Call { f, args } => g.call(ir, f, args)
+        .CallPtr { p, args, rets } => {
+            let back = g.label()
+            let h = g.h
+            g.ref(back)
+            g.h += 1
+            g.args(ir, args)
+            g.x(ir, p)
+            g.op(0x56)
+            g.place(back)
+            g.h = h + rets
+            g.calls.push((g.me, NONE))
+        }
+        .And { a, b } | .Or { a, b } => {
+            let end = g.label()
+            g.x(ir, a)
+            g.op(0x80)
+            g.h += 1
+            if ir.xs[id] is .And { .. } { g.op(0x15) }
+            g.jumpi(end)
+            g.pops(1)
+            g.x(ir, b)
+            g.place(end)
+        }
+        .FnPtr { f } => { let l = g.fn_ref(f); g.ref(l); g.h += 1 }
+        .Size { obj } => { g.op(0x61); g.data.push((g.code.len(), 2 * obj)); g.op(0); g.op(0); g.h += 1 }
+        .Offset { obj } => { g.op(0x61); g.data.push((g.code.len(), 2 * obj + 1)); g.op(0); g.op(0); g.h += 1 }
+        .SelfSize => { g.op(0x61); g.data.push((g.code.len(), NONE)); g.op(0); g.op(0); g.h += 1 }
+        .Heap => g.num(g.heap)
+        .Chk { op, a, b } => {
+            g.x(ir, b)
+            g.x(ir, a)
+            if op == 0x01 { for k in [0x81u8, 0x01, 0x80, 0x91, 0x11] { g.op(k) }; g.panic_jump(0x11) }
+            else if op == 0x03 { for k in [0x81u8, 0x81, 0x10] { g.op(k) }; g.panic_jump(0x11); g.op(0x03) }
+            else if op == 0x02 { for k in [0x81u8, 0x81, 0x02, 0x91, 0x81, 0x83, 0x04, 0x14, 0x90, 0x15, 0x17, 0x15] { g.op(k) }; g.panic_jump(0x11) }
+            else { g.op(0x81); g.op(0x15); g.panic_jump(0x12); g.op(op) }
+            g.h -= 1
+        }
+        .Max { x, max } => { g.x(ir, x); g.op(0x80); g.h += 1; g.push(max); g.op(0x10); g.panic_jump(0x11); g.h -= 2 }
+        .Imm { id: k } => { g.op(0x7f); g.imms.push((k, g.code.len())); for _i in 0..32 { g.op(0) }; g.h += 1 }
+        .Lib { id: k } => { g.op(0x73); g.links.push((k, g.code.len())); for _i in 0..20 { g.op(0) }; g.h += 1 }
+    }
+}
+fn Gen.fn_ref(mut g: Gen, f: u64) -> u64 {
+    if g.fn_label[f] == NONE { g.fn_label[f] = g.label(); g.queue.push(f) }
+    g.fn_label[f]
+}
+fn Gen.panic_label(mut g: Gen, code: u64) -> u64 {
+    for p in g.panics { if p.0 == code { return p.1 } }
+    let l = g.label()
+    g.panics.push((code, l))
+    l
+}
+/// Jumps if the top of the stack is set; leaves counting the height to the caller.
+fn Gen.panic_jump(mut g: Gen, code: u64) { let l = g.panic_label(code); g.ref(l); g.op(0x57) }
+/// `rets := x` is the whole function: no need for a slot to collect the result in.
+fn direct(ir: Ir, f: u64) -> u64 {
+    let k = ir.fns[f]
+    if ir.blocks[k.body].len() != 1 || k.rets.len() != 1 { return NONE }
+    match ir.ss[ir.blocks[k.body][0]] { .Set { vars, x } => if vars.len() == 1 && vars[0] == k.rets[0] { x } else { NONE }, _ => NONE }
+}
+fn Gen.call(mut g: Gen, ir: Ir, f: u64, args: Vec<u64>) {
+    let k = ir.fns[f]
+    g.calls.push((g.me, f))
+    let n = args.len()
+    if (g.uses[f] == 1 || g.small[f]) && !g.active[f] {
+        g.active[f] = true
+        let me = g.me
+        g.me = f
+        let one = direct(ir, f)
+        if one != NONE {
+            g.args_as(ir, args, k.params, me)
+            g.x(ir, one)
+            if n > 0 { if n > 16 { g.again = true } else { g.op((0x8f + n).to_u8()) }; g.pops(n) }
+        } else {
+            g.zeros(k.rets)
+            g.args_as(ir, args, k.params, me)
+            let h = g.h
+            g.scope(ir, k.body, k.leave)
+            g.h = h
+            g.pops(n)
+            // spilled results come back to the stack
+            for i in 0..k.rets.len() { if g.spill[k.rets[i]] {
+                g.num(g.mem[k.rets[i]])
+                g.op(0x51)
+                let d = k.rets.len() - i
+                if d > 16 { g.again = true } else { g.op((0x8f + d).to_u8()) }
+                g.pops(1)
+            } }
+        }
+        g.active[f] = false
+        g.me = me
+        return
+    }
+    let back = g.label()
+    let h = g.h
+    g.ref(back)
+    g.h += 1
+    g.args(ir, args)
+    let l = g.fn_ref(f)
+    g.jump(l)
+    g.place(back)
+    g.h = h + k.rets.len()
+}
+fn Gen.args_as(mut g: Gen, ir: Ir, args: Vec<u64>, params: Vec<u64>, me: u64) {
+    // the arguments belong to the caller
+    let f = g.me
+    g.me = me
+    g.args(ir, args)
+    g.me = f
+    let r: Vec<u64> = params.clone()
+    r.reverse()
+    g.bind(r)
+}
+fn Gen.zeros(mut g: Gen, vars: Vec<u64>) {
+    for v in vars {
+        g.pos[v] = g.h
+        g.num(0)
+        if g.spill[v] { g.num(0); g.num(g.mem[v]); g.op(0x52); g.h -= 2 }
+    }
+}
+/// Runs a block; `Exit { id }` leaves it. Returns whether the end can't be reached.
+fn Gen.scope(mut g: Gen, ir: Ir, body: u64, id: u64) -> bool {
+    let l = g.label()
+    let h = g.h
+    g.exits[id] = (l, h, false)
+    let dead = g.block(ir, body)
+    let used = g.exits[id].2
+    if used { g.place(l) }
+    g.h = h
+    dead && !used
+}
+fn Gen.block(mut g: Gen, ir: Ir, b: u64) -> bool {
+    let h = g.h
+    let n = ir.blocks[b].len()
+    for i in 0..n {
+        if g.stmt(ir, ir.blocks[b][i]) { g.h = h; return true }
+    }
+    g.pops(g.h - h)
+    false
+}
+fn Gen.cond(mut g: Gen, ir: Ir, c: u64, l: u64, when: bool) {
+    match ir.xs[c] {
+        .Op { code, args } if code == 0x15 => return g.cond(ir, args[0], l, !when)
+        .Op { code, args } if code == 0x14 && !when => { g.args(ir, args); g.op(0x18); g.h -= 1; g.jumpi(l); return }
+        .And { a, b } => {
+            if !when { g.cond(ir, a, l, false); g.cond(ir, b, l, false); return }
+            let skip = g.label()
+            g.cond(ir, a, skip, false)
+            g.cond(ir, b, l, true)
+            g.place(skip)
+            return
+        }
+        .Or { a, b } => {
+            if when { g.cond(ir, a, l, true); g.cond(ir, b, l, true); return }
+            let skip = g.label()
+            g.cond(ir, a, skip, true)
+            g.cond(ir, b, l, false)
+            g.place(skip)
+            return
+        }
+        _ => ()
+    }
+    g.x(ir, c)
+    if !when { g.op(0x15) }
+    g.jumpi(l)
+}
+fn Gen.stmt(mut g: Gen, ir: Ir, s: u64) -> bool {
+    match ir.ss[s] {
+        .Let { vars, x } => { if x == NONE { g.zeros(vars) } else { g.x(ir, x); g.bind(vars) } }
+        .Set { vars, x } => {
+            g.x(ir, x)
+            let i = vars.len()
+            while i > 0 { i -= 1; g.write(vars[i]) }
+        }
+        .Do { x } => {
+            let h = g.h
+            g.x(ir, x)
+            if ir.xs[x] is .Op { code, .. } { if code == 0 || code == 0xf3 || code >= 0xfd { return true } }
+            if ir.xs[x] is .Call { f, .. } { if ir.fns[f].name.starts_with("rev_") { return true } }
+            g.pops(g.h - h)
+        }
+        .If { c, a, b } => {
+            let other = g.label()
+            g.cond(ir, c, other, false)
+            let dead = g.block(ir, a)
+            if b == NONE { g.place(other); return false }
+            let end = g.label()
+            if !dead { g.jump(end) }
+            g.place(other)
+            let dead2 = g.block(ir, b)
+            if !dead { g.place(end) }
+            return dead && dead2
+        }
+        .Loop { body, post, brk, cont } => {
+            let top = g.label()
+            let out = g.label()
+            g.exits[brk] = (out, g.h, false)
+            g.place(top)
+            if !g.scope(ir, body, cont) { if !g.block(ir, post) { g.jump(top) } }
+            if !g.exits[brk].2 { return true }
+            g.place(out)
+        }
+        .Scope { body, id } => return g.scope(ir, body, id)
+        .Exit { id } => {
+            let (l, h, _u) = g.exits[id]
+            g.exits[id] = (l, h, true)
+            let n = g.h - h
+            for _i in 0..n { g.op(0x50) }
+            g.jump(l)
+            return true
+        }
+        .PanicIf { c, code } => {
+            let l = g.panic_label(code)
+            g.cond(ir, c, l, true)
+        }
+        .RevertIf { c } => { if g.nope == NONE { g.nope = g.label() }; let l = g.nope; g.cond(ir, c, l, true) }
+    }
+    false
+}
+/// Emits a function: [return address, parameters (first on top)] in, results out.
+fn Gen.func(mut g: Gen, ir: Ir, f: u64) {
+    let k = ir.fns[f]
+    let l = g.fn_label[f]
+    g.me = f
+    g.place(l)
+    let n = k.params.len()
+    let m = k.rets.len()
+    g.h = n + 1
+    // spilling a parameter spills those above it, so that they can be popped
+    let keep: u64 = n
+    for i in 0..n { if g.spill[k.params[i]] { keep = n - 1 - i } }
+    for i in 0..n {
+        let p = k.params[i]
+        if i < n - keep { if !g.spill[p] { g.spill[p] = true; g.again = true }; g.num(g.mem[p]); g.op(0x52); g.h -= 2 } else { g.pos[p] = n - i }
+    }
+    let one = direct(ir, f)
+    let at: Vec<u64> = [] // where result i is
+    if one != NONE { at.push(g.h); g.x(ir, one) }
+    else {
+        for r in k.rets { at.push(g.h); g.pos[r] = g.h; g.num(0); if g.spill[r] { g.num(0); g.num(g.mem[r]); g.op(0x52); g.h -= 2 } }
+        g.active[f] = true
+        let dead = g.scope(ir, k.body, k.leave)
+        g.active[f] = false
+        if dead { return }
+        for i in 0..m { if g.spill[k.rets[i]] {
+            g.num(g.mem[k.rets[i]])
+            g.op(0x51)
+            let d = g.h - 1 - at[i]
+            if d > 16 { g.again = true } else { g.op((0x8f + d).to_u8()) }
+            g.pops(1)
+        } }
+    }
+    // shuffle to [results, return address]
+    let slots: Vec<u64> = Vec.filled(g.h, NONE)
+    slots[0] = m
+    for i in 0..m { slots[at[i]] = i }
+    while true {
+        let top = slots.len() - 1
+        if slots[top] == NONE { g.op(0x50); slots.truncate(top); continue }
+        let want = slots[top]
+        if want != top {
+            let d = top - want
+            if d > 16 { g.again = true; for r in k.rets { g.spill[r] = true }; break }
+            g.op((0x8f + d).to_u8())
+            slots.swap(top, want)
+            continue
+        }
+        let wrong: u64 = NONE
+        for i in 0..top { if slots[i] != i { wrong = i } }
+        if wrong == NONE { break }
+        g.op((0x8f + top - wrong).to_u8())
+        slots.swap(top, wrong)
+    }
+    g.op(0x56)
+}
+
+fn count(ir: Ir, x: u64, mut uses: Vec<u64>, mut size: u64) {
+    size += 1
+    match ir.xs[x] {
+        .Lit { v } => { size += v.byte_len() }
+        .Op { args, .. } => for a in args { count(ir, a, mut uses, mut size) }
+        .Call { f, args } => { uses[f] += 1; size += 8; for a in args { count(ir, a, mut uses, mut size) } }
+        .CallPtr { p, args, .. } => { size += 8; count(ir, p, mut uses, mut size); for a in args { count(ir, a, mut uses, mut size) } }
+        .And { a, b } | .Or { a, b } => { size += 7; count(ir, a, mut uses, mut size); count(ir, b, mut uses, mut size) }
+        .FnPtr { f } => uses[f] += 2
+        .Imm { .. } | .Lib { .. } => { size += 32 }
+        .Chk { a, b, .. } => { size += 14; count(ir, a, mut uses, mut size); count(ir, b, mut uses, mut size) }
+        .Max { x, .. } => { size += 10; count(ir, x, mut uses, mut size) }
+        _ => { size += 2 }
+    }
+}
+fn count_block(ir: Ir, b: u64, mut uses: Vec<u64>, mut size: u64) {
+    for s in ir.blocks[b] {
+        size += 1
+        match ir.ss[s] {
+            .Let { x, vars } => { size += vars.len(); if x != NONE { count(ir, x, mut uses, mut size) } }
+            .Set { x, .. } | .Do { x } => { size += 1; count(ir, x, mut uses, mut size) }
+            .If { c, a, b: e } => { size += 6; count(ir, c, mut uses, mut size); count_block(ir, a, mut uses, mut size); if e != NONE { size += 5; count_block(ir, e, mut uses, mut size) } }
+            .Loop { body, post, .. } => { size += 10; count_block(ir, body, mut uses, mut size); count_block(ir, post, mut uses, mut size) }
+            .Scope { body, .. } => count_block(ir, body, mut uses, mut size)
+            .Exit { .. } => { size += 4 }
+            .PanicIf { c, .. } | .RevertIf { c } => { size += 4; count(ir, c, mut uses, mut size) }
+        }
+    }
+}
+
+/// How deep below the heap `f`'s frame starts: after every caller's. None: a cycle through a function with a frame.
+fn frame(f: u64, callers: Vec<Vec<u64>>, sizes: Vec<u64>, mut at: Vec<u64>, mut state: Vec<u8>) -> bool {
+    if state[f] == 2 { return true }
+    if state[f] == 1 { return false }
+    state[f] = 1
+    let ok = true
+    let top: u64 = 0
+    for c in callers[f] {
+        if c == f { if sizes[f] > 0 { ok = false }; continue }
+        if !frame(c, callers, sizes, mut at, mut state) {
+            // a cycle is fine as long as nothing in it has a frame
+            if sizes[f] > 0 || sizes[c] > 0 { ok = false }
+            continue
+        }
+        top = std.num.max(top, at[c] + sizes[c])
+    }
+    at[f] = top
+    state[f] = 2
+    ok
+}
+
+/// `main` is the entry function. `reserved` words below the frames hold immutables while constructing.
+pub fn emit(ir: Ir, main: u64, reserved: u64, data: Vec<Object>) -> Object fails { Err } {
+    if ir.bug != "" { fail Err { msg: "internal: ${ir.bug}", at: 0, sure: false } }
+    let nf = ir.fns.len()
+    let uses: Vec<u64> = Vec.filled(nf, 0)
+    let small: Vec<bool> = Vec.filled(nf, false)
+    let owner: Vec<u64> = Vec.filled(ir.vars, NONE)
+    // only count what main reaches
+    let seen: Vec<bool> = Vec.filled(nf, false)
+    let todo: Vec<u64> = vec1(main)
+    seen[main] = true
+    while todo.len() > 0 {
+        let f = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if !ir.fns[f].defined { fail Err { msg: "internal: no body for ${ir.fns[f].name}", at: 0, sure: false } }
+        let mine: Vec<u64> = Vec.filled(nf, 0)
+        let size: u64 = 0
+        count_block(ir, ir.fns[f].body, mut mine, mut size)
+        small[f] = size + ir.fns[f].params.len() + ir.fns[f].rets.len() <= 14
+        for i in 0..nf { uses[i] += mine[i]; if mine[i] > 0 && !seen[i] { seen[i] = true; todo.push(i) } }
+        own(ir, f, ir.fns[f].body, mut owner)
+        for v in ir.fns[f].params { owner[v] = f }
+        for v in ir.fns[f].rets { owner[v] = f }
+    }
+    let spill: Vec<bool> = Vec.filled(ir.vars, false)
+    let mem: Vec<u64> = Vec.filled(ir.vars, 0x80)
+    let heap = 0x80 + 32 * reserved
+    let settled = false
+    let round: u64 = 0
+    while true {
+        round += 1
+        if round > 200 { fail Err { msg: "could not place every variable", at: 0, sure: false } }
+        let g = Gen {
+            code: [], labels: [], fixes: [], h: 0, pos: Vec.filled(ir.vars, 0), spill: spill.clone(), mem: mem.clone(), again: false
+            exits: Vec.filled(ir.ids, (0, 0, false)), fn_label: Vec.filled(nf, NONE), uses: uses.clone(), small: small.clone(), queue: [], active: Vec.filled(nf, false)
+            panics: [], nope: NONE, imms: [], heap, sizes: [], data: [], calls: [], me: main, links: []
+        }
+        g.active[main] = true
+        let _ = g.scope(ir, ir.fns[main].body, ir.fns[main].leave)
+        g.op(0x00)
+        let q: u64 = 0
+        while q < g.queue.len() { let f = g.queue[q]; g.func(ir, f); q += 1 }
+        if g.again { spill = g.spill.clone(); settled = false; continue }
+        if !settled {
+            // the stack is settled; now lay out the frames and generate once more with real addresses
+            let sizes: Vec<u64> = Vec.filled(nf, 0)
+            let any = false
+            for v in 0..ir.vars { if spill[v] && owner[v] != NONE { sizes[owner[v]] += 32; any = true } }
+            settled = true
+            if any {
+                let callers: Vec<Vec<u64>> = Vec.filled(nf, [])
+                let pointed: Vec<u64> = []
+                for i in 0..ir.xs.len() { if ir.xs[i] is .FnPtr { f } { if !pointed.contains(f) { pointed.push(f) } } }
+                for c in g.calls {
+                    if c.1 == NONE { for p in pointed { if !callers[p].contains(c.0) { callers[p].push(c.0) } } }
+                    else if !callers[c.1].contains(c.0) { callers[c.1].push(c.0) }
+                }
+                let at: Vec<u64> = Vec.filled(nf, 0)
+                let state: Vec<u8> = Vec.filled(nf, 0)
+                let base = 0x80 + 32 * reserved
+                heap = base
+                for f in 0..nf {
+                    if !frame(f, callers, sizes, mut at, mut state) { fail Err { msg: "recursion with more variables than the stack can hold", at: 0, sure: false } }
+                    heap = std.num.max(heap, base + at[f] + sizes[f])
+                }
+                let next: Vec<u64> = Vec.filled(nf, 0)
+                for v in 0..ir.vars { if spill[v] && owner[v] != NONE { let f = owner[v]; mem[v] = base + at[f] + next[f]; next[f] += 32 } }
+                continue
+            }
+        }
+        for i in 0..g.panics.len() {
+            let (code, l) = g.panics[i]
+            g.place(l)
+            g.push_be(w(code))
+            for b in [0x60u8, 0x04, 0x52, 0x63, 0x4e, 0x48, 0x7b, 0x71, 0x60, 0xe0, 0x1b, 0x5f, 0x52, 0x60, 0x24, 0x5f, 0xfd] { g.op(b) }
+        }
+        if g.nope != NONE { let l = g.nope; g.place(l); for b in [0x5fu8, 0x5f, 0xfd] { g.op(b) } }
+        for i in 0..g.fixes.len() {
+            let (p, l) = g.fixes[i]
+            let to = g.labels[l]
+            if to == NONE { fail Err { msg: "internal: label never placed", at: 0, sure: false } }
+            g.code[p] = (to / 256).to_u8()
+            g.code[p + 1] = (to % 256).to_u8()
+        }
+        let starts: Vec<u64> = []
+        if data.len() > 0 { g.op(0xfe) }
+        for d in data { for l in d.links { g.links.push((l.0, g.code.len() + l.1)) }; starts.push(g.code.len()); g.code.push_bytes(d.code) }
+        if g.code.len() > 65535 { fail Err { msg: "code over 65535 bytes", at: 0, sure: false } }
+        for i in 0..g.data.len() {
+            let (p, k) = g.data[i]
+            let v = if k == NONE { g.code.len() } else if k % 2 == 1 { starts[k / 2] } else { data[k / 2].code.len() }
+            g.code[p] = (v / 256).to_u8()
+            g.code[p + 1] = (v % 256).to_u8()
+        }
+        let Gen { code, imms, links, .. } = move g
+        return Object { code, imms, links }
+    }
+    Object.none()
+}
+fn own(ir: Ir, f: u64, b: u64, mut owner: Vec<u64>) {
+    for s in ir.blocks[b] {
+        match ir.ss[s] {
+            .Let { vars, .. } => for v in vars { owner[v] = f }
+            .If { a, b: e, .. } => { own(ir, f, a, mut owner); if e != NONE { own(ir, f, e, mut owner) } }
+            .Loop { body, post, .. } => { own(ir, f, body, mut owner); own(ir, f, post, mut owner) }
+            .Scope { body, .. } => own(ir, f, body, mut owner)
+            _ => ()
+        }
+    }
+}

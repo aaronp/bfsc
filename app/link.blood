@@ -1,0 +1,122 @@
+namespace bfsc
+
+// Imports, scopes and base-contract order.
+
+/// False if it was there already.
+fn add(mut m: Map<str, Vec<Decl>>, name: str, d: Decl) -> bool {
+    let v = m.lookup_str(name) ?? []
+    if v.contains(d) { return false }
+    v.push(d)
+    m.insert(name.clone(), v)
+    true
+}
+fn join(from: str, p: str) -> str {
+    if !p.starts_with("./") && !p.starts_with("../") { return p.clone() }
+    let out: Vec<str> = from.split("/")
+    out.truncate(out.len() - 1)
+    for seg in p.split("/") { if seg == ".." { let _ = out.try_pop() } else if seg != "." { out.push(seg.clone()) } }
+    std.text.join(out, "/")
+}
+fn file_named(a: Ast, name: str) -> u64 { for i in 0..a.files.len() { if a.files[i].name == name { return i } }; NONE }
+
+/// Each file's names, its imports included. Files may import each other, so repeat until nothing is new.
+fn scopes(a: Ast) -> Vec<Map<str, Vec<Decl>>> fails { Err } {
+    let out: Vec<Map<str, Vec<Decl>>> = []
+    let to: Vec<Vec<u64>> = []
+    for f in a.files {
+        let m: Map<str, Vec<Decl>> = Map.new()
+        for d in f.decls { let _ = add(mut m, d.0, d.1) }
+        out.push(m)
+        let ids: Vec<u64> = []
+        for i in f.imports {
+            let id = file_named(a, join(f.name, i.path))
+            if id == NONE { fail Err { msg: "Source not found: ${i.path}", at: i.at, sure: true } }
+            ids.push(id)
+        }
+        to.push(ids)
+    }
+    let more = true
+    while more {
+        more = false
+        for f in 0..a.files.len() {
+            for k in 0..to[f].len() {
+                let m = a.files[f].imports[k]
+                let from = to[f][k]
+                if m.alias != "" { if add(mut out[f], m.alias, Decl.Module { id: from }) { more = true }; continue }
+                if m.names.len() > 0 {
+                    for n in m.names { for d in out[from].lookup_str(n.0) ?? [] { if add(mut out[f], n.1, d) { more = true } } }
+                    continue
+                }
+                if from == f { continue }
+                for n in out[from].keys() { for d in out[from].lookup_str(n) ?? [] { if add(mut out[f], n, d) { more = true } } }
+            }
+        }
+    }
+    for f in 0..a.files.len() { for m in a.files[f].imports { for n in m.names { if !out[f].contains_str(n.1) { fail Err { msg: "Declaration ${n.0} not found in ${m.path}", at: m.at, sure: true } } } } }
+    out
+}
+pub fn Ast.find_path(a: Ast, path: Vec<str>, contract: u64, file: u64) -> Vec<Decl> {
+    let ds: Vec<Decl> = []
+    if contract != NONE && contract < a.members.len() { ds = a.members[contract].lookup_str(path[0]) ?? [] }
+    if ds.len() == 0 { ds = a.scopes[file].lookup_str(path[0]) ?? [] }
+    for i in 1..path.len() {
+        if ds.len() != 1 { return [] }
+        match ds[0] {
+            .Module { id } => { ds = a.scopes[id].lookup_str(path[i]) ?? [] }
+            .Contract { id } => { ds = a.members[id].lookup_str(path[i]) ?? [] }
+            _ => return []
+        }
+    }
+    ds
+}
+fn base_ids(a: Ast, c: u64) -> Vec<u64> fails { Err } {
+    let out: Vec<u64> = []
+    for b in a.contracts[c].bases {
+        let ds = a.find_path(b.path, NONE, a.contracts[c].file)
+        if ds.len() == 1 { if ds[0] is .Contract { id } { out.push(id); continue } }
+        fail Err { msg: "unknown base ${b.path[b.path.len() - 1]}", at: b.at, sure: true }
+    }
+    out
+}
+/// C3, most derived first, with the bases listed "most base-like" to "most derived".
+fn linearize(a: Ast, c: u64, mut lins: Vec<Vec<u64>>, depth: u64) fails { Err } {
+    if lins[c].len() > 0 { return }
+    if depth > 200 { fail Err { msg: "circular inheritance", at: a.contracts[c].at, sure: true } }
+    let bases = base_ids(a, c)?
+    let seqs: Vec<Vec<u64>> = []
+    let direct: Vec<u64> = []
+    let i = bases.len()
+    while i > 0 { i -= 1; linearize(a, bases[i], mut lins, depth + 1)?; seqs.push(lins[bases[i]].clone()); direct.push(bases[i]) }
+    seqs.push(move direct)
+    let out = vec1(c)
+    while true {
+        let pick: u64 = NONE
+        let left = false
+        for s in seqs {
+            if s.len() == 0 { continue }
+            left = true
+            let ok = true
+            for t in seqs { for k in 1..t.len() { if t[k] == s[0] { ok = false } } }
+            if ok { pick = s[0]; break }
+        }
+        if !left { break }
+        if pick == NONE { fail Err { msg: "Linearization of inheritance graph impossible", at: a.contracts[c].at, sure: true } }
+        out.push(pick)
+        for k in 0..seqs.len() { if seqs[k].len() > 0 { if seqs[k][0] == pick { let _ = seqs[k].try_remove(0) } } }
+    }
+    lins[c] = out
+}
+pub fn link(move a: Ast) -> Ast fails { Err } {
+    a.scopes = scopes(a)?
+    let lins: Vec<Vec<u64>> = Vec.filled(a.contracts.len(), [])
+    for c in 0..a.contracts.len() { linearize(a, c, mut lins, 0)? }
+    let members: Vec<Map<str, Vec<Decl>>> = []
+    for c in 0..a.contracts.len() {
+        let m: Map<str, Vec<Decl>> = Map.new()
+        for b in lins[c] { for d in a.contracts[b].decls { let _ = add(mut m, d.0, d.1) } }
+        members.push(m)
+    }
+    a.lins = lins
+    a.members = members
+    a
+}

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bfsc: the bloody fast Solidity compiler</title>
+<meta name="description" content="Write Solidity and see it compile as you type, in your browser. bfsc is a small, fast Solidity compiler written in Blood.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path fill='%23b3132b' d='M16 2c5 8 10 12 10 18a10 10 0 0 1-20 0c0-6 5-10 10-18z'/></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2c5 8 10 12 10 18a10 10 0 0 1-20 0c0-6 5-10 10-18z"/></svg>bfsc</h1>
+  <p>the bloody fast Solidity compiler</p>
+  <nav>
+    <label><span class="hidden">Example</span><select id="examples"></select></label>
+    <button id="share" type="button">Share</button>
+    <a href="https://github.com/aaronp/bfsc">GitHub</a>
+  </nav>
+</header>
+<p class="warn"><strong>Experimental and unaudited.</strong> Use solc for anything that holds value. Nothing you type leaves your browser.</p>
+<main>
+  <section id="editor" aria-label="Solidity source"></section>
+  <section id="result" aria-label="Result" aria-busy="true">
+    <p id="status" role="status">Loading the compiler…</p>
+    <ul id="errors"></ul>
+    <div id="output" hidden>
+      <div class="bar">
+        <label><span class="hidden">Contract</span><select id="contract"></select></label>
+        <div id="kinds" role="group" aria-label="Show">
+          <button type="button" data-kind="abi" aria-pressed="true">ABI</button><button type="button" data-kind="bin" aria-pressed="false">Bytecode</button><button type="button" data-kind="run" aria-pressed="false">Runtime</button>
+        </div>
+        <button id="copy" type="button">Copy</button>
+      </div>
+      <pre id="text" tabindex="0"></pre>
+    </div>
+    <div id="check">
+      <button id="compare" type="button">Compare with solc</button> <button id="report" type="button">Report a problem</button>
+      <p id="compared" role="status">Comparing downloads solc, about 8 MB, the first time.</p>
+    </div>
+  </section>
+</main>
+<footer>
+  <p>Install it: <code>curl -fsSL https://aaronp.github.io/bfsc/install.sh | bash</code> or <code>npx bfsc</code></p>
+  <p>Written in <a href="https://blood-lang.org/">Blood</a>. Not affiliated with the Solidity team. The comparison uses <a href="https://github.com/ethereum/solidity/tree/v0.8.38">solc 0.8.38</a> (<a href="https://github.com/ethereum/solidity/blob/v0.8.38/LICENSE.txt">GPL-3.0</a>).</p>
+</footer>
+<script type="module" src="main.js"></script>
+</body>
+</html>

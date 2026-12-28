@@ -1,0 +1,101 @@
+namespace bfsc
+
+// ABI JSON, in solc's order: by type, then name, then selector.
+
+fn quote(s: str) -> str { "\"$s\"" }
+/// `lib`: of a library's function, where types keep their names.
+fn C.item(mut c: C, a: Ast, name: str, t: u64, indexed: str, lib: bool) -> str fails { Err } {
+    let base = t
+    let tail = ""
+    while true { if c.ty(base) is .Arr { elem, len, .. } { tail = "${if len == DYN { "[]" } else { "[$len]" }}$tail"; base = elem } else { break } }
+    let parts = ""
+    let kind = if lib { c.lib_name(a, t, 0)? } else { c.canon(a, t)? }
+    if c.ty(base) is .Struct { id, .. } {
+        let ms = c.members(a, id)?
+        let v: Vec<str> = []
+        for i in 0..ms.len() { v.push(c.item(a, a.vars[a.structs[id].fields[i]].name, ms[i], "", lib)?) }
+        parts = "\"components\":[${std.text.join(v, ",")}],"
+        kind = "tuple$tail"
+    }
+    "{$parts$indexed\"internalType\":${quote(c.inner(a, t)?)},\"name\":${quote(name)},\"type\":${quote(kind)}}"
+}
+fn C.items(mut c: C, a: Ast, vars: Vec<u64>, contract: u64, file: u64, lib: bool) -> str fails { Err } {
+    let ts = c.var_types(a, vars, contract, file)?
+    let v: Vec<str> = []
+    for i in 0..ts.len() { v.push(c.item(a, a.vars[vars[i]].name, ts[i], "", lib)?) }
+    std.text.join(v, ",")
+}
+pub fn abi(a: Ast, d: u64, events: Vec<u64>, errors: Vec<u64>) -> str fails { Err } {
+    let c = C.new(a, d, false)
+    let out: Vec<(str, str)> = []
+    let k = ctor_of(a, d)
+    if k != NONE && a.contracts[d].kind != "abstract" { out.push(("0", "{\"inputs\":[${c.items(a, a.fns[k].params, d, a.fns[k].file, false)?}],\"stateMutability\":${quote(a.fns[k].mutability)},\"type\":\"constructor\"}")) }
+    let ers = errors.clone()
+    let evs = events.clone()
+    {
+        for b in a.lins[d] { for x in a.contracts[b].decls { match x.1 { .Error { id } => if !ers.contains(id) { ers.push(id) }, .Event { id } => if !evs.contains(id) { evs.push(id) }, _ => () } } }
+    }
+    let seen: Set<str> = Set.new()
+    for id in ers {
+        let e = a.errors[id]
+        let ts = c.var_types(a, e.params, e.contract, e.file)?
+        let sig = "${e.name}(${c.canon_list(a, ts)?})"
+        if !seen.insert("e$sig") { continue }
+        out.push(("1${e.name} ${hex(hash4(sig))}", "{\"inputs\":[${c.items(a, e.params, e.contract, e.file, false)?}],\"name\":${quote(e.name)},\"type\":\"error\"}"))
+    }
+    for id in evs {
+        let e = a.events[id]
+        let ts = c.var_types(a, e.params, e.contract, e.file)?
+        let sig = "${e.name}(${c.canon_list(a, ts)?})"
+        if !seen.insert("v$sig") { continue }
+        let v: Vec<str> = []
+        for i in 0..ts.len() { v.push(c.item(a, a.vars[e.params[i]].name, ts[i], "\"indexed\":${a.vars[e.params[i]].indexed},", false)?) }
+        out.push(("2${e.name} ${hex(hash4(sig))}", "{\"anonymous\":${e.anonymous},\"inputs\":[${std.text.join(v, ",")}],\"name\":${quote(e.name)},\"type\":\"event\"}"))
+    }
+    let f = special(a, d, "fallback")
+    if f != NONE { out.push(("3", "{\"stateMutability\":${quote(a.fns[f].mutability)},\"type\":\"fallback\"}")) }
+    let lib = a.contracts[d].kind == "library"
+    for e in c.entries(a)? {
+        // a library lists only what can also be called directly
+        if lib && e.k < GETTER {
+            let (p, r) = c.fn_types(a, e.k)?
+            let skip = level(a.fns[e.k].mutability) > level("view")
+            for t in p { if c.t.loc(t) == LS { skip = true } }
+            for t in r { if c.t.loc(t) == LS { skip = true } }
+            if skip { continue }
+        }
+        let (ins, outs, m, name) = if e.k < GETTER {
+            let g = a.fns[e.k]
+            (c.items(a, g.params, g.contract, g.file, lib)?, c.items(a, g.rets, g.contract, g.file, lib)?, g.mutability.clone(), g.name.clone())
+        } else {
+            let v = a.vars[e.k - GETTER]
+            let (p, _r) = c.getter_types(a, e.k - GETTER)?
+            let ns = c.getter_names(a, e.k - GETTER)?
+            let x: Vec<str> = []
+            for i in 0..p.len() { x.push(c.item(a, ns.0[i], p[i], "", lib)?) }
+            let y: Vec<str> = []
+            let r = c.getter_types(a, e.k - GETTER)?.1
+            for i in 0..r.len() { y.push(c.item(a, ns.1[i], r[i], "", lib)?) }
+            (std.text.join(x, ","), std.text.join(y, ","), "view", v.name.clone())
+        }
+        out.push(("4$name ${hex(e.sel)}", "{\"inputs\":[$ins],\"name\":${quote(name)},\"outputs\":[$outs],\"stateMutability\":${quote(m)},\"type\":\"function\"}"))
+    }
+    if special(a, d, "receive") != NONE { out.push(("5", "{\"stateMutability\":\"payable\",\"type\":\"receive\"}")) }
+    out.sort_by_key { x => x.0.clone() }
+    let v: Vec<str> = []
+    for x in out { v.push(x.1.clone()) }
+    "[${std.text.join(v, ",")}]"
+}
+/// Names of a getter's parameters (named mapping keys) and results (struct members, or a named mapping value).
+fn C.getter_names(mut c: C, a: Ast, v: u64) -> (Vec<str>, Vec<str>) fails { Err } {
+    let k = a.vars[v]
+    let t = c.tn(a, k.tn, k.contract, k.file, LS)?
+    let ps: Vec<str> = []
+    let one = ""
+    let n = k.tn
+    while true { match a.tn[n] { .Map { value, key_name, value_name, .. } => { ps.push(key_name.clone()); one = value_name.clone(); n = value }, .Arr { elem, .. } => { ps.push(""); n = elem }, _ => break } }
+    while true { match c.ty(t) { .Map { v: x, .. } => { t = c.t.at(x, LS) }, .Arr { elem, .. } => { t = c.t.at(elem, LS) }, _ => break } }
+    let rs: Vec<str> = []
+    if c.ty(t) is .Struct { id, .. } { let ms = c.members(a, id)?; for i in 0..ms.len() { if !(c.ty(ms[i]) is .Map { .. } | .Arr { .. }) { rs.push(a.vars[a.structs[id].fields[i]].name.clone()) } } } else { rs.push(one) }
+    (ps, rs)
+}

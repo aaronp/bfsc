@@ -1,0 +1,412 @@
+namespace bfsc
+
+// The intermediate language: 256-bit words, numbered variables, structured control flow, functions.
+// Expressions built from Solidity only read state (they may revert). Impure ones stand alone in a Let, Set or Do.
+// Arguments are evaluated last to first, as in Yul.
+
+pub enum X {
+    Lit { v: uint.U256 }
+    Var { id: u64 }
+    Op { code: u8, args: Vec<u64> }
+    Call { f: u64, args: Vec<u64> }
+    CallPtr { p: u64, args: Vec<u64>, rets: u64 }
+    And { a: u64, b: u64 }
+    Or { a: u64, b: u64 }
+    FnPtr { f: u64 }
+    Size { obj: u64 }
+    Offset { obj: u64 }
+    SelfSize
+    Heap
+    Imm { id: u64 }
+    /// the address of a deployed library, filled in when the code is linked
+    Lib { id: u64 }
+    /// checked uint256 `a op b`: panics on overflow, or on a zero divisor
+    Chk { op: u8, a: u64, b: u64 }
+    /// `x`, which panics if over `max`
+    Max { x: u64, max: uint.U256 }
+}
+pub enum S {
+    Let { vars: Vec<u64>, x: u64 }
+    Set { vars: Vec<u64>, x: u64 }
+    Do { x: u64 }
+    If { c: u64, a: u64, b: u64 }
+    Loop { body: u64, post: u64, brk: u64, cont: u64 }
+    Scope { body: u64, id: u64 }
+    Exit { id: u64 }
+    PanicIf { c: u64, code: u64 }
+    RevertIf { c: u64 }
+}
+pub struct IrFn { name: str, params: Vec<u64>, rets: Vec<u64>, body: u64, leave: u64, defined: bool }
+pub struct Ir { xs: Vec<X>, ss: Vec<S>, blocks: Vec<Vec<u64>>, fns: Vec<IrFn>, names: Map<str, u64>, vars: u64, ids: u64, cur: u64, tick: u64, bug: str, frozen: Set<u64> }
+
+pub fn Ir.new() -> Ir {
+    let ir = Ir { xs: [], ss: [], blocks: [], fns: [], names: Map.new(), vars: 0, ids: 0, cur: 0, tick: 0, bug: "", frozen: Set.new() }
+    ir.blocks.push([])
+    ir
+}
+pub fn w(n: u64) -> uint.U256 { uint.U256.from_u64(n) }
+pub fn Ir.x(mut ir: Ir, move x: X) -> u64 { ir.xs.push(move x); ir.xs.len() - 1 }
+pub fn Ir.lit(mut ir: Ir, v: uint.U256) -> u64 { ir.x(X.Lit { v }) }
+pub fn Ir.n(mut ir: Ir, v: u64) -> u64 { ir.x(X.Lit { v: w(v) }) }
+pub fn Ir.v(mut ir: Ir, id: u64) -> u64 { ir.x(X.Var { id }) }
+pub fn Ir.fresh(mut ir: Ir) -> u64 { ir.vars += 1; ir.vars - 1 }
+pub fn Ir.id(mut ir: Ir) -> u64 { ir.ids += 1; ir.ids - 1 }
+pub fn Ir.lit_of(ir: Ir, x: u64) -> Option<uint.U256> { match ir.xs[x] { .Lit { v } => .Some(v), _ => .None } }
+/// Cheap and unaffected by later statements only if a literal; cheap to repeat if a variable too.
+pub fn Ir.simple(ir: Ir, x: u64) -> bool { ir.xs[x] is .Lit { .. } | .Var { .. } }
+pub fn Ir.st(mut ir: Ir, move s: S) {
+    ir.ss.push(move s)
+    ir.tick += 1
+    let n = ir.ss.len() - 1
+    ir.blocks[ir.cur].push(n)
+}
+pub fn Ir.open(mut ir: Ir) -> u64 {
+    let was = ir.cur
+    ir.blocks.push([])
+    ir.cur = ir.blocks.len() - 1
+    was
+}
+/// Ends the block opened by the matching `open` and returns its number.
+pub fn Ir.close(mut ir: Ir, was: u64) -> u64 { let b = ir.cur; ir.cur = was; b }
+pub fn Ir.let1(mut ir: Ir, x: u64) -> u64 {
+    let id = ir.fresh()
+    let _ = ir.frozen.insert(id)
+    let vars: Vec<u64> = []
+    vars.push(id)
+    ir.st(S.Let { vars, x })
+    id
+}
+/// Unchanged by any later statement: a literal, or a variable that is never assigned again.
+pub fn Ir.steady(ir: Ir, x: u64) -> bool { match ir.xs[x] { .Lit { .. } | .FnPtr { .. } | .Imm { .. } | .Lib { .. } => true, .Var { id } => ir.frozen.contains(id), _ => false } }
+pub fn Ir.set1(mut ir: Ir, id: u64, x: u64) { let vars: Vec<u64> = []; vars.push(id); ir.st(S.Set { vars, x }) }
+/// The value under a name that can be used more than once.
+pub fn Ir.tmp(mut ir: Ir, x: u64) -> u64 { if ir.steady(x) { return x }; let id = ir.let1(x); ir.v(id) }
+
+pub fn vec1(a: u64) -> Vec<u64> { let v: Vec<u64> = []; v.push(a); v }
+pub fn vec2(a: u64, b: u64) -> Vec<u64> { let v: Vec<u64> = []; v.push(a); v.push(b); v }
+pub fn vec3(a: u64, b: u64, c: u64) -> Vec<u64> { let v: Vec<u64> = []; v.push(a); v.push(b); v.push(c); v }
+
+fn is_true(b: bool) -> uint.U256 { if b { uint.U256.ONE } else { uint.U256.ZERO } }
+fn fold(code: u8, a: uint.U256, b: uint.U256) -> Option<uint.U256> {
+    if code == 0x01 { .Some(a.wrapping_add(b)) } else if code == 0x02 { .Some(a.wrapping_mul(b)) } else if code == 0x03 { .Some(a.wrapping_sub(b)) }
+    else if code == 0x04 { if b.is_zero() { .Some(b) } else { .Some(a.div(b) ?? b) } }
+    else if code == 0x06 { if b.is_zero() { .Some(b) } else { .Some(a.rem(b) ?? b) } }
+    else if code == 0x10 { .Some(is_true(a.lt(b))) } else if code == 0x11 { .Some(is_true(a.gt(b))) } else if code == 0x14 { .Some(is_true(a == b)) }
+    else if code == 0x16 { .Some(a.bit_and(b)) } else if code == 0x17 { .Some(a.bit_or(b)) } else if code == 0x18 { .Some(a.bit_xor(b)) }
+    else if code == 0x1b { .Some(if a.lt(w(256)) { b.wrapping_shl(a.low_u64()) } else { uint.U256.ZERO }) }
+    else if code == 0x1c { .Some(if a.lt(w(256)) { b.wrapping_shr(a.low_u64()) } else { uint.U256.ZERO }) }
+    else { .None }
+}
+pub fn Ir.op1(mut ir: Ir, code: u8, a: u64) -> u64 {
+    if ir.lit_of(a) is .Some(v) {
+        if code == 0x15 { return ir.lit(is_true(v.is_zero())) }
+        if code == 0x19 { return ir.lit(v.bit_not()) }
+    }
+    ir.x(X.Op { code, args: vec1(a) })
+}
+pub fn Ir.op2(mut ir: Ir, code: u8, a: u64, b: u64) -> u64 {
+    let p = ir.lit_of(a)
+    let q = ir.lit_of(b)
+    if p is .Some(x) { if q is .Some(y) { if fold(code, x, y) is .Some(r) { return ir.lit(r) } } }
+    if p is .Some(x) { if x.is_zero() && (code == 0x01 || code == 0x17 || code == 0x18 || code == 0x1b || code == 0x1c) { return b } }
+    if q is .Some(y) {
+        if y.is_zero() && (code == 0x01 || code == 0x03 || code == 0x17 || code == 0x18) { return a }
+        if y == uint.U256.ONE && (code == 0x02 || code == 0x04) { return a }
+        if y == uint.U256.MAX && code == 0x16 { return a }
+    }
+    ir.x(X.Op { code, args: vec2(a, b) })
+}
+pub fn Ir.op0(mut ir: Ir, code: u8) -> u64 { ir.x(X.Op { code, args: [] }) }
+pub fn Ir.not(mut ir: Ir, a: u64) -> u64 { ir.op1(0x15, a) }
+pub fn Ir.do_op(mut ir: Ir, code: u8, move args: Vec<u64>) { let x = ir.x(X.Op { code, args: move args }); ir.st(S.Do { x }) }
+
+/// The function called `name`, declared if it's new; its body may come later.
+pub fn Ir.func(mut ir: Ir, name: str) -> u64 {
+    if ir.names.lookup_str(name) is .Some(f) { return f }
+    let leave = ir.id()
+    ir.fns.push(IrFn { name: name.clone(), params: [], rets: [], body: NONE, leave, defined: false })
+    let f = ir.fns.len() - 1
+    ir.names.insert(name.clone(), f)
+    f
+}
+pub fn Ir.call(mut ir: Ir, name: str, move args: Vec<u64>) -> u64 { let f = ir.func(name); ir.x(X.Call { f, args: move args }) }
+
+// ── opcodes ──────────────────────────────────────────────────────────────────
+
+/// (opcode, arguments, results) of a Yul builtin.
+fn builtin(s: str) -> Option<(u8, u64, u64)> {
+    let table = " stop:00:0:0 add:01:2:1 mul:02:2:1 sub:03:2:1 div:04:2:1 sdiv:05:2:1 mod:06:2:1 smod:07:2:1 addmod:08:3:1 mulmod:09:3:1 exp:0a:2:1 signextend:0b:2:1 lt:10:2:1 gt:11:2:1 slt:12:2:1 sgt:13:2:1 eq:14:2:1 iszero:15:1:1 and:16:2:1 or:17:2:1 xor:18:2:1 not:19:1:1 byte:1a:2:1 shl:1b:2:1 shr:1c:2:1 sar:1d:2:1 keccak256:20:2:1 address:30:0:1 balance:31:1:1 origin:32:0:1 caller:33:0:1 callvalue:34:0:1 calldataload:35:1:1 calldatasize:36:0:1 calldatacopy:37:3:0 codesize:38:0:1 codecopy:39:3:0 gasprice:3a:0:1 extcodesize:3b:1:1 extcodecopy:3c:4:0 returndatasize:3d:0:1 returndatacopy:3e:3:0 extcodehash:3f:1:1 blockhash:40:1:1 coinbase:41:0:1 timestamp:42:0:1 number:43:0:1 prevrandao:44:0:1 difficulty:44:0:1 gaslimit:45:0:1 chainid:46:0:1 selfbalance:47:0:1 basefee:48:0:1 blobhash:49:1:1 blobbasefee:4a:0:1 pop:50:1:0 mload:51:1:1 mstore:52:2:0 mstore8:53:2:0 sload:54:1:1 sstore:55:2:0 msize:59:0:1 gas:5a:0:1 tload:5c:1:1 tstore:5d:2:0 mcopy:5e:3:0 log0:a0:2:0 log1:a1:3:0 log2:a2:4:0 log3:a3:5:0 log4:a4:6:0 create:f0:3:1 call:f1:7:1 callcode:f2:7:1 return:f3:2:0 delegatecall:f4:6:1 create2:f5:4:1 staticcall:fa:6:1 revert:fd:2:0 invalid:fe:0:0 selfdestruct:ff:1:0 "
+    let at = table.find(" $s:") catch { _ => return .None }
+    let k = at + s.len() + 2
+    let b: [u8] = table
+    .Some((hexval(b[k]) * 16 + hexval(b[k + 1]), (b[k + 3] - '0').to_u64(), (b[k + 5] - '0').to_u64()))
+}
+pub fn results(code: u8) -> u64 {
+    if code == 0x00 || code == 0x37 || code == 0x39 || code == 0x3c || code == 0x3e || (code >= 0x50 && code <= 0x53 && code != 0x51) || code == 0x55 || code == 0x5d || code == 0x5e || (code >= 0xa0 && code <= 0xa4) || code == 0xf3 || code >= 0xfd { 0 } else { 1 }
+}
+
+// ── Yul ──────────────────────────────────────────────────────────────────────
+
+/// What a name outside the assembly block stands for: a variable, or a value that can only be read.
+pub struct Outer { name: str, id: u64, x: u64 }
+
+struct Yul { s: str, i: u64, tok: str, at: u64, vars: Vec<(str, u64)>, fns: Vec<(str, u64)>, outer: Vec<Outer>, assigned: Vec<u64>, brk: u64, cont: u64, leave: u64, floor: u64, touch: u64, quits: bool, used: Vec<u64> }
+
+fn Yul.next(mut y: Yul) fails { Err } {
+    let s: [u8] = y.s
+    let n = s.len()
+    let i = y.i
+    while i < n {
+        if s[i] <= 32 { i += 1 }
+        else if s[i] == '/' && i + 1 < n && s[i + 1] == '/' { while i < n && s[i] != '\n' { i += 1 } }
+        else if s[i] == '/' && i + 1 < n && s[i + 1] == '*' { i += 2; while i + 1 < n && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }; i += 2 }
+        else { break }
+    }
+    if i >= n { y.tok = ""; y.i = n; return }
+    let from = i
+    if is_word(s[i]) { while i < n && (is_word(s[i]) || s[i] == '.') { i += 1 } }
+    else if s[i] == '"' || s[i] == '\'' {
+        let q = s[i]
+        i += 1
+        while i < n && s[i] != q { if s[i] == '\\' { i += 1 }; i += 1 }
+        i += 1
+    }
+    else if i + 1 < n && ((s[i] == ':' && s[i + 1] == '=') || (s[i] == '-' && s[i + 1] == '>')) { i += 2 }
+    else { i += 1 }
+    y.tok = y.s[from..i].clone()
+    y.i = i
+}
+fn Yul.eat(mut y: Yul, t: str) -> bool fails { Err } { if y.tok == t { y.next()?; true } else { false } }
+fn Yul.want(mut y: Yul, t: str) fails { Err } { if !y.eat(t)? { fail Err { msg: "assembly: expected '$t' but got '${y.tok}'", at: y.at, sure: true } } }
+fn Yul.word(mut y: Yul) -> str fails { Err } { let t = y.tok.clone(); y.next()?; t }
+
+fn Yul.find(y: Yul, name: str) -> Option<u64> {
+    let i = y.vars.len()
+    while i > y.floor { i -= 1; if y.vars[i].0 == name { return .Some(y.vars[i].1) } }
+    // inside an assembly function, only its own names
+    if y.leave != NONE { return .None }
+    for o in y.outer { if o.name == name && o.id != NONE { return .Some(o.id) } }
+    .None
+}
+fn Yul.expr(mut y: Yul, mut ir: Ir) -> u64 fails { Err } {
+    let t = y.word()?
+    if t.len() == 0 { fail Err { msg: "assembly: unexpected end", at: y.at, sure: false } }
+    let c = t.byte(0)
+    if is_digit(c) {
+        let v: Option<uint.U256> = if t.starts_with("0x") { try uint.U256.parse_radix(t[2..], 16) } else { try uint.U256.parse_radix(t, 10) }
+        match v { .Some(n) => return ir.lit(n), .None => fail Err { msg: "assembly: bad number $t", at: y.at, sure: false } }
+    }
+    if c == '"' || c == '\'' || (t == "hex" && (y.tok.starts_with("\"") || y.tok.starts_with("'"))) {
+        let hex = t == "hex"
+        let q = if hex { y.word()? } else { t.clone() }
+        let bytes: Vec<u8> = []
+        let _ = read_quoted(q, 0, y.at, hex, mut bytes)?
+        if bytes.len() > 32 { fail Err { msg: "assembly: string over 32 bytes", at: y.at, sure: true } }
+        while bytes.len() < 32 { bytes.push(0) }
+        return ir.lit(uint.U256.from_be_slice(bytes) ?? uint.U256.ZERO)
+    }
+    if t == "true" { return ir.n(1) }
+    if t == "false" { return ir.n(0) }
+    if !y.eat("(")? {
+        if y.find(t) is .Some(id) { y.used.push(id); return ir.v(id) }
+        for o in y.outer { if o.name == t && o.x != NONE { return o.x } }
+        fail Err { msg: "assembly: unknown name $t", at: y.at, sure: true }
+    }
+    let args: Vec<u64> = []
+    while !y.eat(")")? { if args.len() > 0 { y.want(",")? }; args.push(y.expr(mut ir)?) }
+    let i = y.fns.len()
+    while i > 0 { i -= 1; if y.fns[i].0 == t { let f = y.fns[i].1; return ir.x(X.Call { f, args }) } }
+    if t == "heap" { return ir.x(X.Heap) }
+    if builtin(t) is .Some(b) {
+        if args.len() != b.1 { fail Err { msg: "assembly: $t takes ${b.1} arguments", at: y.at, sure: true } }
+        let k = touches(b.0)
+        if k > y.touch { y.touch = k }
+        if b.0 == 0x00 || b.0 == 0xf3 || b.0 >= 0xfd { y.quits = true }
+        return if b.1 == 1 { ir.op1(b.0, args[0]) } else if b.1 == 2 && b.2 == 1 && b.0 != 0xf0 { ir.op2(b.0, args[0], args[1]) } else { ir.x(X.Op { code: b.0, args }) }
+    }
+    // only the compiler's own helpers may call by a name that isn't defined yet
+    if y.at != NONE { fail Err { msg: "assembly: unknown function $t", at: y.at, sure: true } }
+    ir.call(t, move args)
+}
+fn Yul.block(mut y: Yul, mut ir: Ir) -> u64 fails { Err } {
+    y.want("{")?
+    let was = ir.open()
+    let nv = y.vars.len()
+    let nf = y.fns.len()
+    // functions are visible in the whole block: declare them before reading it
+    let save_i = y.i
+    let save_t = y.tok.clone()
+    let depth: u64 = 0
+    while y.tok != "" {
+        if y.tok == "{" { depth += 1 } else if y.tok == "}" { if depth == 0 { break }; depth -= 1 }
+        else if y.tok == "function" && depth == 0 {
+            y.next()?
+            let k = ir.fns.len()
+            let f = ir.func("${y.tok}#$k")
+            y.fns.push((y.tok.clone(), f))
+        }
+        y.next()?
+    }
+    y.i = save_i
+    y.tok = save_t
+    while !y.eat("}")? { y.stmt(mut ir)? }
+    y.vars.truncate(nv)
+    y.fns.truncate(nf)
+    ir.close(was)
+}
+fn Yul.func(mut y: Yul, mut ir: Ir, f: u64) fails { Err } {
+    let mark = y.vars.len()
+    let floor = y.floor
+    let leave = y.leave
+    let (brk, cont) = (y.brk, y.cont)
+    y.want("(")?
+    while !y.eat(")")? { if ir.fns[f].params.len() > 0 { y.want(",")? }; let id = ir.fresh(); y.vars.push((y.word()?, id)); ir.fns[f].params.push(id) }
+    if y.eat("->")? { while y.tok != "{" { if ir.fns[f].rets.len() > 0 { y.want(",")? }; let id = ir.fresh(); y.vars.push((y.word()?, id)); ir.fns[f].rets.push(id) } }
+    if y.at != NONE { y.floor = mark }
+    y.leave = ir.fns[f].leave
+    let body = y.block(mut ir)?
+    ir.fns[f].body = body
+    ir.fns[f].defined = true
+    y.leave = leave
+    y.brk = brk
+    y.cont = cont
+    y.floor = floor
+    y.vars.truncate(mark)
+}
+fn Yul.stmt(mut y: Yul, mut ir: Ir) fails { Err } {
+    if y.tok == "{" { let body = y.block(mut ir)?; let id = ir.id(); ir.st(S.Scope { body, id }); return }
+    if y.eat("let")? {
+        let names: Vec<str> = []
+        names.push(y.word()?)
+        while y.eat(",")? { names.push(y.word()?) }
+        let x: u64 = if y.eat(":=")? { y.expr(mut ir)? } else { NONE }
+        let vars: Vec<u64> = []
+        for n in names { let id = ir.fresh(); vars.push(id); y.vars.push((n.clone(), id)) }
+        ir.st(S.Let { vars, x })
+        return
+    }
+    if y.eat("if")? { let c = y.expr(mut ir)?; let a = y.block(mut ir)?; ir.st(S.If { c, a, b: NONE }); return }
+    if y.eat("for")? {
+        // the init block's variables live through the loop
+        y.want("{")?
+        let was = ir.open()
+        let nv = y.vars.len()
+        while !y.eat("}")? { y.stmt(mut ir)? }
+        let loop_was = ir.open()
+        let c = y.expr(mut ir)?
+        let post = y.block(mut ir)?
+        let (brk, cont) = (y.brk, y.cont)
+        y.brk = ir.id()
+        y.cont = ir.id()
+        let out = ir.open()
+        ir.st(S.Exit { id: y.brk })
+        let a = ir.close(out)
+        let nc = ir.not(c)
+        ir.st(S.If { c: nc, a, b: NONE })
+        let inner = y.block(mut ir)?
+        let sid = ir.id()
+        ir.st(S.Scope { body: inner, id: sid })
+        let body = ir.close(loop_was)
+        ir.st(S.Loop { body, post, brk: y.brk, cont: y.cont })
+        y.brk = brk
+        y.cont = cont
+        y.vars.truncate(nv)
+        let whole = ir.close(was)
+        let id = ir.id()
+        ir.st(S.Scope { body: whole, id })
+        return
+    }
+    if y.eat("switch")? {
+        let v0 = y.expr(mut ir)?
+        let v = ir.tmp(v0)
+        // cases nest: if eq {..} else { if eq {..} else {default} }
+        let opens: Vec<(u64, u64, u64)> = []
+        let last: u64 = NONE
+        while true {
+            if y.eat("case")? {
+                let k = y.expr(mut ir)?
+                let c = ir.op2(0x14, v, k)
+                let a = y.block(mut ir)?
+                let was = ir.open()
+                opens.push((c, a, was))
+            } else if y.eat("default")? { last = y.block(mut ir)?; let id = ir.id(); ir.st(S.Scope { body: last, id }); break }
+            else { break }
+        }
+        while opens.len() > 0 {
+            let (c, a, was) = opens[opens.len() - 1]
+            opens.truncate(opens.len() - 1)
+            let b = ir.close(was)
+            let none = ir.blocks[b].len() == 0
+            ir.st(S.If { c, a, b: if none { NONE } else { b } })
+        }
+        return
+    }
+    if y.eat("break")? { ir.st(S.Exit { id: y.brk }); return }
+    if y.eat("continue")? { ir.st(S.Exit { id: y.cont }); return }
+    if y.eat("leave")? { ir.st(S.Exit { id: y.leave }); return }
+    if y.eat("function")? {
+        let name = y.word()?
+        let f: u64 = NONE
+        if y.at == NONE { f = ir.func(name) } else { for p in y.fns { if p.0 == name { f = p.1 } } }
+        return y.func(mut ir, f)?
+    }
+    // `a, b := f()` or a bare call
+    let save_i = y.i
+    let save_t = y.tok.clone()
+    let names: Vec<str> = []
+    names.push(y.word()?)
+    while y.eat(",")? { names.push(y.word()?) }
+    if y.eat(":=")? {
+        let vars: Vec<u64> = []
+        for n in names {
+            let .Some(id) = y.find(n) else { fail Err { msg: "assembly: can't assign to $n", at: y.at, sure: true } }
+            vars.push(id)
+            y.assigned.push(id)
+        }
+        let x = y.expr(mut ir)?
+        ir.st(S.Set { vars, x })
+        return
+    }
+    y.i = save_i
+    y.tok = save_t
+    if y.at == NONE && (y.tok == "panic_if" || y.tok == "revert_if") {
+        let panic = y.tok == "panic_if"
+        y.next()?
+        y.want("(")?
+        let c = y.expr(mut ir)?
+        if !panic { y.want(")")?; ir.st(S.RevertIf { c }); return }
+        y.want(",")?
+        let k = y.expr(mut ir)?
+        y.want(")")?
+        let code = (ir.lit_of(k) ?? w(0)).low_u64()
+        ir.st(S.PanicIf { c, code })
+        return
+    }
+    let x = y.expr(mut ir)?
+    ir.st(S.Do { x })
+}
+/// What an opcode does to the chain: 0 nothing, 1 reads it, 2 changes it.
+fn touches(code: u8) -> u64 {
+    if code == 0x55 || code == 0x5d || (code >= 0xa0 && code <= 0xa4) || code == 0xf0 || code == 0xf1 || code == 0xf2 || code == 0xf4 || code == 0xf5 || code == 0xff { 2 }
+    else if (code >= 0x30 && code <= 0x34) || code == 0x3a || code == 0x3b || code == 0x3c || (code >= 0x3f && code <= 0x4a) || code == 0x54 || code == 0x5a || code == 0x5c || code == 0xfa { 1 } else { 0 }
+}
+pub struct Asm { assigned: Vec<u64>, used: Vec<u64>, touch: u64, quits: bool }
+/// Compiles an assembly block into the current block; returns the outer variables it assigned and what it does.
+pub fn Ir.assembly(mut ir: Ir, text: str, move outer: Vec<Outer>, at: u64) -> Asm fails { Err } {
+    let y = Yul { s: text.clone(), i: 0, tok: "", at, vars: [], fns: [], outer: move outer, assigned: [], brk: NONE, cont: NONE, leave: NONE, floor: 0, touch: 0, quits: false, used: [] }
+    y.next()?
+    let body = y.block(mut ir)?
+    let id = ir.id()
+    ir.st(S.Scope { body, id })
+    let Yul { assigned, used, touch, quits, .. } = move y
+    Asm { assigned, used, touch, quits }
+}
+/// Defines the compiler's own helpers: `function name(..) -> .. { .. }`, any number.
+pub fn Ir.helper(mut ir: Ir, text: str) {
+    let y = Yul { s: text.clone(), i: 0, tok: "", at: NONE, vars: [], fns: [], outer: [], assigned: [], brk: NONE, cont: NONE, leave: NONE, floor: 0, touch: 0, quits: false, used: [] }
+    let was = ir.open()
+    let bad = try { y.next()?; while y.tok != "" { y.stmt(mut ir)? }; "" } catch { Err { msg, .. } => msg }
+    let _ = ir.close(was)
+    // a helper that doesn't parse is this compiler's bug: `emit` refuses
+    if bad != "" { ir.bug = "helper: $bad in $text" }
+}

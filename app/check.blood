@@ -1,0 +1,273 @@
+namespace bfsc
+
+// What solc refuses though it doesn't get in the way of compiling: clashing names, wrong overrides, and mistakes in
+// code nothing reaches. Runs once over every contract, after they are built.
+
+/// Per contract: its direct bases, and its own functions, modifiers and getters by signature.
+struct Defs { bases: Vec<Vec<u64>>, own: Vec<Map<str, u64>> }
+
+fn C.sig(mut c: C, a: Ast, k: u64) -> str fails { Err } {
+    if k < GETTER { let f = a.fns[k]; if f.kind == "modifier" { return "modifier ${f.name}" }; if f.kind != "function" { return f.kind.clone() } }
+    let (p, _r, _m) = c.cand_types(a, k)?
+    "${c.cand_name(a, k)} ${c.sig_key(a, p)?}"
+}
+fn home(a: Ast, k: u64) -> u64 { if k >= GETTER { a.vars[k - GETTER].contract } else { a.fns[k].contract } }
+fn here(mut c: C, a: Ast, k: u64) { c.at = if k >= GETTER { a.vars[k - GETTER].at } else { a.fns[k].at } }
+fn over(a: Ast, k: u64) -> Over { if k >= GETTER { a.vars[k - GETTER].over.clone() } else { a.fns[k].over.clone() } }
+fn in_interface(a: Ast, k: u64) -> bool { a.contracts[home(a, k)].kind == "interface" }
+/// What contract `d` inherits under this signature: the nearest definition along each base.
+fn Defs.above(ds: Defs, d: u64, sig: str, mut out: Vec<u64>) {
+    for b in ds.bases[d] { if ds.own[b].lookup_str(sig) is .Some(k) { if !out.contains(k) { out.push(k) } } else { ds.above(b, sig, mut out) } }
+}
+
+// ── names ────────────────────────────────────────────────────────────────────
+
+fn decl_home(a: Ast, d: Decl) -> u64 {
+    match d { .Struct { id } => a.structs[id].contract, .Enum { id } => a.enums[id].contract, .Event { id } => a.events[id].contract, .Error { id } => a.errors[id].contract, .Udvt { id } => a.udvts[id].contract, .Fn { id } => a.fns[id].contract, .Var { id } => a.vars[id].contract, _ => NONE }
+}
+fn hidden(a: Ast, d: Decl) -> bool { match d { .Var { id } => a.vars[id].vis == "private", .Fn { id } => a.fns[id].vis == "private", _ => false } }
+/// Whether two declarations of one name can't stand together; `y` is inherited if `up`.
+fn clash(a: Ast, x: Decl, y: Decl, up: bool) -> bool {
+    if up && hidden(a, y) { return false }
+    match (x, y) {
+        (.Fn { id: f }, .Fn { id: g }) => a.fns[f].kind != a.fns[g].kind || (a.fns[f].kind == "modifier" && !up)
+        (.Event { .. }, .Event { .. }) => false
+        (.Var { id }, .Fn { id: g }) => !(up && a.vars[id].vis == "public" && a.fns[g].kind == "function")
+        _ => true
+    }
+}
+fn C.names(mut c: C, a: Ast) fails { Err } {
+    for m in a.scopes { for n in m.keys() {
+        let ds = m.lookup_str(n) ?? []
+        for i in 1..ds.len() { if clash(a, ds[i], ds[0], false) { return c.wrong<()>("Identifier already declared: $n")? } }
+        let sigs: Vec<str> = []
+        if ds.len() > 1 { for d in ds { if d is .Fn { id } { let s = c.sig(a, id)?; if sigs.contains(s) { here(mut c, a, id); return c.wrong<()>("$n is defined twice")? }; sigs.push(s) } } }
+    } }
+    for i in 0..a.structs.len() { try { let _ = c.members(a, i)? } catch { e => c.sure(e)? } }
+    for s in a.structs { if s.fields.len() == 0 { return c.wrong<()>("Defining empty structs is disallowed: ${s.name}")? }; c.unique(a, s.fields, [])? }
+    for e in a.events { c.unique(a, e.params, [])? }
+    for e in a.errors { c.unique(a, e.params, [])? }
+    for e in a.enums { for i in 1..e.items.len() { if (e.items.index_of(e.items[i]) ?? i) < i { return c.wrong<()>("Identifier already declared: ${e.items[i]}")? } } }
+}
+fn C.names_in(mut c: C, a: Ast, d: u64) fails { Err } {
+    c.at = a.contracts[d].at
+    for n in a.members[d].keys() {
+        let ds = a.members[d].lookup_str(n) ?? []
+        for i in 1..ds.len() { for j in 0..i { if clash(a, ds[j], ds[i], decl_home(a, ds[j]) != decl_home(a, ds[i])) { return c.wrong<()>("Identifier already declared: $n")? } } }
+        let sigs: Vec<Vec<u64>> = []
+        if ds.len() > 1 { for x in ds { if x is .Event { id } {
+            let e = a.events[id]
+            let ts = c.var_types(a, e.params, e.contract, e.file)?
+            if sigs.contains(ts) { return c.wrong<()>("event $n is defined twice")? }
+            sigs.push(ts)
+        } } }
+    }
+}
+
+// ── what a definition may say ────────────────────────────────────────────────
+
+fn holed(a: Ast, s: u64) -> bool {
+    if s == NONE { return false }
+    match a.st[s] {
+        .Hole => true
+        .Block { items, .. } => { for i in items { if holed(a, i) { return true } }; false }
+        .If { a: x, b: y, .. } => holed(a, x) || holed(a, y)
+        .While { body, .. } | .DoWhile { body, .. } | .For { body, .. } => holed(a, body)
+        .Try { body, catches, .. } => { for k in catches { if holed(a, k.body) { return true } }; holed(a, body) }
+        _ => false
+    }
+}
+fn C.says(mut c: C, a: Ast, f: u64) fails { Err } {
+    let g = a.fns[f]
+    let home: str = if g.contract == NONE { "" } else { a.contracts[g.contract].kind.clone() }
+    let what: str = if g.kind == "function" || g.kind == "modifier" { g.name.clone() } else { g.kind.clone() }
+    here(mut c, a, f)
+    if g.body == NONE { c.unique(a, g.params, g.rets)? }
+    let outside = g.vis == "external" || g.vis == "public"
+    for i in 0..g.params.len() + g.rets.len() {
+        let v = a.vars[if i < g.params.len() { g.params[i] } else { g.rets[i - g.params.len()] }]
+        if g.kind == "constructor" && i < g.params.len() && (v.loc == "calldata" || (v.loc == "storage" && home != "abstract")) { return c.wrong<()>("Data location must be memory: ${v.name} of the constructor")? }
+        if outside && v.loc == "storage" && home != "library" { return c.wrong<()>("Data location must be memory or calldata: ${v.name} of $what")? }
+        if g.body == NONE { try { let t = c.tn(a, v.tn, g.contract, g.file, loc_of(v.loc))?; c.needs_loc(t, v.loc)? } catch { e => c.sure(e)? } }
+    }
+    if (home == "" || home == "library" || g.kind == "constructor") && (g.open || g.over.set) { return c.wrong<()>("$what can't be virtual or override anything")? }
+    if g.vis == "private" && g.open { return c.wrong<()>("$what can't be both virtual and private")? }
+    if g.mutability == "payable" && g.kind == "function" && (home == "" || home == "library" || g.vis == "internal" || g.vis == "private") { return c.wrong<()>("$what can't be payable")? }
+    if home == "interface" {
+        if g.kind == "constructor" { return c.wrong<()>("an interface has no constructor")? }
+        if g.kind != "modifier" && g.vis != "external" { return c.wrong<()>("Functions in interfaces must be declared external: $what")? }
+        if g.invokes.len() > 0 { return c.wrong<()>("Functions in interfaces cannot have modifiers: $what")? }
+        if g.kind != "modifier" && g.body != NONE { return c.wrong<()>("Functions in interfaces cannot have an implementation: $what")? }
+    } else if g.body == NONE && (!g.open || home == "library") { return c.wrong<()>("$what has no body, so it must be virtual")? }
+    if home == "library" && g.kind != "function" && g.kind != "modifier" { return c.wrong<()>("Libraries cannot have a ${g.kind}")? }
+    let ok = match g.kind {
+        "constructor" => g.mutability == "nonpayable" || g.mutability == "payable"
+        "modifier" => g.mutability == "nonpayable" && g.vis == ""
+        "receive" => g.vis == "external" && g.mutability == "payable"
+        "fallback" => g.vis == "external" && (g.mutability == "nonpayable" || g.mutability == "payable")
+        _ => true
+    }
+    if g.kind == "modifier" && g.body != NONE && !holed(a, g.body) { return c.wrong<()>("Modifier body does not contain '_': $what")? }
+    if !ok { return c.wrong<()>("$what has the wrong visibility or mutability")? }
+}
+
+// ── overrides ────────────────────────────────────────────────────────────────
+
+fn level(m: str) -> u64 { if m == "pure" { 0 } else if m == "view" { 1 } else if m == "nonpayable" { 2 } else { 3 } }
+/// `k` replaces `s`: may it?
+fn C.replaces(mut c: C, a: Ast, k: u64, s: u64) fails { Err } {
+    let n = c.cand_name(a, k)
+    if s >= GETTER { return c.wrong<()>("Cannot override public state variable $n")? }
+    let g = a.fns[s]
+    if !over(a, k).set && !(in_interface(a, s) && g.kind != "modifier") { return c.wrong<()>("Overriding $n is missing the \"override\" specifier")? }
+    if !g.open && !in_interface(a, s) { return c.wrong<()>("Trying to override non-virtual $n. Did you forget to add \"virtual\"?")? }
+    if g.kind == "modifier" { if c.fn_types(a, k)?.0 != c.fn_types(a, s)?.0 { return c.wrong<()>("Override changes the parameters of modifier $n")? }; return }
+    if k >= GETTER { if g.vis != "external" { return c.wrong<()>("Public state variables can override only external functions: $n")? } }
+    else if a.fns[k].vis != g.vis && !(g.vis == "external" && a.fns[k].vis == "public") { return c.wrong<()>("Overriding function visibility differs: $n")? }
+    if g.kind == "function" {
+        if k < GETTER && g.vis != "external" { if c.fn_types(a, k)? != c.fn_types(a, s)? { return c.wrong<()>("Overriding function return types or data locations differ: $n")? } }
+        let (_p, r, _m) = c.cand_types(a, k)?
+        let (_q, t, _o) = c.cand_types(a, s)?
+        if c.sig_key(a, r)? != c.sig_key(a, t)? { return c.wrong<()>("Overriding function return types differ: $n")? }
+    }
+    let m = level(if k < GETTER { a.fns[k].mutability } else if a.vars[k - GETTER].constant { "pure" } else { "view" })
+    let was = level(g.mutability)
+    if m != was && (m > was || was == 3) { return c.wrong<()>("Overriding function changes state mutability: $n")? }
+    if k < GETTER { if a.fns[k].body == NONE && g.body != NONE { return c.wrong<()>("$n has a body in the base and none here")? } }
+}
+fn C.overrides(mut c: C, a: Ast, ds: Defs, d: u64) fails { Err } {
+    for sig in ds.own[d].keys() {
+        let k = ds.own[d].lookup_str(sig) ?? 0
+        here(mut c, a, k)
+        let up: Vec<u64> = []
+        ds.above(d, sig, mut up)
+        for s in up { c.replaces(a, k, s)? }
+        let o = over(a, k)
+        if !o.set { if up.len() > 1 { return c.wrong<()>("${c.cand_name(a, k)} needs to name the contracts it overrides")? }; continue }
+        if up.len() == 0 { return c.wrong<()>("${c.cand_name(a, k)} has \"override\" but overrides nothing")? }
+        let named: Vec<u64> = []
+        for p in o.paths {
+            let x = a.find_path(p, d, a.contracts[d].file)
+            if x.len() != 1 { return c.wrong<()>("unknown contract ${p[p.len() - 1]}")? }
+            let .Contract { id } = x[0] else { return c.wrong<()>("${p[p.len() - 1]} isn't a contract")? }
+            if named.contains(id) { return c.wrong<()>("${p[p.len() - 1]} is named twice")? }
+            named.push(id)
+        }
+        let want: Vec<u64> = []
+        for s in up { want.push(home(a, s)) }
+        for x in named { if !want.contains(x) { return c.wrong<()>("Invalid contract specified in override list: ${a.contracts[x].name}")? } }
+        if want.len() > 1 { for x in want { if !named.contains(x) { return c.wrong<()>("${c.cand_name(a, k)} needs to name ${a.contracts[x].name} in its override list")? } } }
+    }
+    c.at = a.contracts[d].at
+    let done: Set<str> = Set.new()
+    let whole = a.contracts[d].kind == "contract"
+    if whole { for f in a.contracts[d].fns { if a.fns[f].body == NONE { return c.wrong<()>("Contract ${a.contracts[d].name} should be marked as abstract: ${a.fns[f].name} has no body")? } } }
+    if ds.bases[d].len() < 2 && !whole { return }
+    for b in a.lins[d][1..] { for sig in ds.own[b].keys() {
+        if ds.own[d].contains_str(sig) || !done.insert(sig.clone()) { continue }
+        let k = ds.own[b].lookup_str(sig) ?? 0
+        if whole && k < GETTER { if a.fns[k].body == NONE { return c.wrong<()>("Contract ${a.contracts[d].name} should be marked as abstract: ${a.fns[k].name} has no body")? } }
+        let up: Vec<u64> = []
+        ds.above(d, sig, mut up)
+        if up.len() > 1 { if ds.torn(a, sig, up) { return c.wrong<()>("${a.contracts[d].name} must override ${c.cand_name(a, up[0])}: two or more bases define it")? } }
+    } }
+}
+/// Several inherited definitions, none here: false if one of them is on every path through the bases, so it decides.
+fn Defs.torn(ds: Defs, a: Ast, sig: str, up: Vec<u64>) -> bool {
+    // a graph from the contract (start) through each definition to those it overrides, and from the last ones to end
+    let start = NONE
+    let end = NONE + 1
+    let nodes = up.clone()
+    let edges: Vec<(u64, u64)> = []
+    for k in up { edges.push((start, k)) }
+    let i: u64 = 0
+    while i < nodes.len() {
+        let more: Vec<u64> = []
+        ds.above(home(a, nodes[i]), sig, mut more)
+        if more.len() == 0 { edges.push((nodes[i], end)) }
+        for k in more { edges.push((nodes[i], k)); if !nodes.contains(k) { nodes.push(k) } }
+        i += 1
+    }
+    let left = up.clone()
+    for v in nodes {
+        // without v, does start still reach end?
+        let seen = vec1(start)
+        let j: u64 = 0
+        while j < seen.len() {
+            for e in edges {
+                let to: u64 = if e.0 == seen[j] { e.1 } else if e.1 == seen[j] { e.0 } else { continue }
+                if to != v && !seen.contains(to) { seen.push(to) }
+            }
+            j += 1
+        }
+        if seen.contains(end) { continue }
+        let below = vec1(v)
+        let q: u64 = 0
+        while q < below.len() { for e in edges { if e.0 == below[q] && !below.contains(e.1) { below.push(e.1) } }; q += 1 }
+        let bare = v < GETTER && a.fns[v].body == NONE
+        left.retain { x => !below.contains(x) || (x == v && !bare) }
+    }
+    left.len() > 1
+}
+
+// ── everything ───────────────────────────────────────────────────────────────
+
+/// Only certain mistakes count: what this compiler merely can't do may stay in code that is never used.
+fn C.sure(c: C, move e: Err) fails { Err } { if e.sure { fail e } }
+fn C.contract_ok(mut c: C, a: Ast, ds: Defs, d: u64, b: Built) fails { Err } {
+    let k = a.contracts[d]
+    c.at = k.at
+    for x in ds.bases[d] {
+        let kind = a.contracts[x].kind
+        if k.kind == "library" || kind == "library" || (k.kind == "interface" && kind != "interface") { return c.wrong<()>("${k.name} can't inherit from ${a.contracts[x].name}")? }
+    }
+    for f in k.fns { c.says(a, f)? }
+    for v in k.vars {
+        c.at = a.vars[v].at
+        if a.vars[v].over.set && a.vars[v].vis != "public" { return c.wrong<()>("only a public state variable can override: ${a.vars[v].name}")? }
+        if k.kind == "interface" { return c.wrong<()>("Variables cannot be declared in interfaces: ${a.vars[v].name}")? }
+        if k.kind == "library" && !a.vars[v].constant { return c.wrong<()>("Library variables must be constant: ${a.vars[v].name}")? }
+    }
+    try { c.names_in(a, d)? } catch { e => c.sure(e)? }
+    try { c.overrides(a, ds, d)? } catch { e => c.sure(e)? }
+    c.d = d
+    c.layout(a) catch { e => c.sure(e)? }
+    for v in k.vars { if a.vars[v].immutable {
+        c.at = a.vars[v].at
+        let t = c.tn(a, a.vars[v].tn, d, k.file, LS) catch { e => { c.sure(e)?; continue } }
+        if !c.t.is_value(t) { return c.wrong<()>("Immutable variables cannot have a non-value type: ${a.vars[v].name}")? }
+    } }
+    let built = b.objs.lookup(2 * d + 1) is .Some(_)
+    for v in k.vars { if a.vars[v].constant || (!built && a.vars[v].init != NONE) { try { c.init(a, d, v)? } catch { e => c.sure(e)? } } }
+    for f in k.fns { c.unreached(a, f, b)? }
+}
+fn C.unreached(mut c: C, a: Ast, f: u64, b: Built) fails { Err } {
+    if a.fns[f].body == NONE || b.seen.contains(f) { return }
+    c.creation = a.fns[f].kind == "constructor"
+    try { c.lower(a, f)? } catch { e => c.sure(e)? }
+    c.own = NONE
+}
+pub fn check(a: Ast, b: Built) fails { Err } {
+    if a.contracts.len() == 0 { return }
+    let c = C.new(a, 0, false)
+    c.dry = true
+    try { c.names(a)? } catch { e => c.sure(e)? }
+    let ds = Defs { bases: [], own: [] }
+    for d in 0..a.contracts.len() {
+        ds.bases.push(base_ids(a, d)?)
+        let m: Map<str, u64> = Map.new()
+        let ks: Vec<u64> = []
+        for v in a.contracts[d].vars { if a.vars[v].vis == "public" { ks.push(GETTER + v) } }
+        ks.append_copy(a.contracts[d].fns)
+        for k in ks {
+            here(mut c, a, k)
+            let s = c.sig(a, k) catch { e => { c.sure(e)?; continue } }
+            if m.contains_str(s) { return c.wrong<()>("${if k < GETTER && a.fns[k].kind != "function" { a.fns[k].kind.clone() } else { c.cand_name(a, k) }} is defined twice")? }
+            m.insert(s, k)
+        }
+        let _ = m.remove("constructor")
+        ds.own.push(m)
+    }
+    for d in 0..a.contracts.len() { c.contract_ok(a, ds, d, b)? }
+    for f in 0..a.fns.len() { if a.fns[f].contract == NONE { c.says(a, f)?; c.unreached(a, f, b)? } }
+}

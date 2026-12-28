@@ -1,0 +1,7 @@
+Package {
+    name: "bfsc"
+    src: "."
+    deps: [Dep { name: "uint", caps: [] }]
+    caps: []
+    ffi: Ffi { symbols: ["bfsc_*"] }
+}

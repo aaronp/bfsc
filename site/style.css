@@ -1,0 +1,40 @@
+:root { color-scheme: light dark; --bg: #fbfaf9; --panel: #fff; --ink: #211b1c; --soft: #6b5f61; --line: #e2dbda; --red: #a81129; --key: #a81129; --type: #1f5f8b; --str: #3c6e2f; --num: #8a5a00; --bad: #b3261e; --good: #2e6b34; --note: #fbeeda }
+@media (prefers-color-scheme: dark) { :root { --bg: #171314; --panel: #1f1a1b; --ink: #ece5e4; --soft: #a99c9d; --line: #3a3031; --red: #f0647a; --key: #f28b9b; --type: #86b9e0; --str: #a3cf93; --num: #e0b265; --bad: #ff8f86; --good: #8fce96; --note: #33291a } }
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif }
+a { color: var(--red) }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .9rem; padding: .7rem 1rem }
+h1 { display: flex; align-items: center; gap: .35rem; margin: 0; font-size: 1.5rem; letter-spacing: -.02em }
+h1 svg { width: 1.3rem; fill: var(--red) }
+header p { margin: 0; color: var(--soft) }
+nav { min-width: 0; display: flex; align-items: center; gap: .6rem; margin-left: auto }
+.warn { margin: 0; padding: .4rem 1rem; background: var(--note); font-size: .88rem }
+main { flex: 1; display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); min-height: 26rem }
+section { min-width: 0; background: var(--panel); border-top: 1px solid var(--line) }
+#editor { border-right: 1px solid var(--line); position: relative }
+#editor .cm-editor { position: absolute; inset: 0; font-size: 14px }
+.cm-editor.cm-focused { outline: none }
+#editor .cm-scroller { font-family: ui-monospace, Menlo, Consolas, monospace }
+#editor .cm-gutters { background: var(--panel); color: var(--soft); border-right: 1px solid var(--line) }
+#editor .cm-activeLine, #editor .cm-activeLineGutter { background: color-mix(in srgb, var(--red) 6%, transparent) }
+#editor .cm-cursor { border-left-color: var(--ink) }
+.tok-keyword { color: var(--key) } .tok-typeName, .tok-className { color: var(--type) } .tok-string, .tok-string2 { color: var(--str) } .tok-number, .tok-bool, .tok-atom { color: var(--num) } .tok-comment { color: var(--soft); font-style: italic }
+#result { display: flex; flex-direction: column; gap: .7rem; padding: .9rem 1rem }
+#result p, #errors { margin: 0 }
+#status { font-weight: 600 } .good { color: var(--good) } .bad { color: var(--bad) }
+#errors { padding: 0; list-style: none } #errors:empty { display: none }
+#errors li + li { margin-top: .4rem }
+#errors button { width: 100%; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; border-color: var(--bad) }
+#output { flex: 1; display: flex; flex-direction: column; gap: .5rem; min-height: 12rem } #output[hidden] { display: none }
+.bar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center } .bar select { max-width: 100% } #copy { margin-left: auto }
+#kinds { display: flex } #kinds button { border-radius: 0; margin-left: -1px } #kinds button:first-child { border-radius: 6px 0 0 6px } #kinds button:last-child { border-radius: 0 6px 6px 0 }
+[aria-pressed=true] { background: var(--red); color: var(--panel); border-color: var(--red) }
+pre { flex: 1 1 0; min-height: 10rem; margin: 0; padding: .7rem; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere }
+#compared { margin-top: .4rem !important; font-size: .88rem; white-space: pre-line }
+button, select { font: inherit; font-size: .9rem; padding: .3rem .7rem; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; cursor: pointer }
+button:hover:not([aria-pressed=true]), select:hover { border-color: var(--red) }
+:focus-visible { outline: 2px solid var(--red); outline-offset: 1px }
+footer { padding: .6rem 1rem; border-top: 1px solid var(--line); color: var(--soft); font-size: .85rem } footer p { margin: .15rem 0 } code { font: .92em ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere }
+#compared:not(.good, .bad) { color: var(--soft) }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+@media (max-width: 760px) { main { grid-template-columns: minmax(0, 1fr) } #editor { height: 24rem; border-right: 0 } header p { display: none } nav label { min-width: 0 } #examples { width: 100% } }

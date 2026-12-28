@@ -1,0 +1,759 @@
+namespace bfsc
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '$' }
+fn hexval(c: u8) -> u8 { if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 } }
+
+fn punct_len(s: [u8], i: u64) -> u64 {
+    let a = s[i]
+    let b: u8 = if i + 1 < s.len() { s[i + 1] } else { 0 }
+    let c: u8 = if i + 2 < s.len() { s[i + 2] } else { 0 }
+    if a == b && (a == '<' || a == '>') { return if c == '=' { 3 } else { 2 } }
+    if b == '=' && (a == '=' || a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '|' || a == '&' || a == '^') { return 2 }
+    if a == b && (a == '&' || a == '|' || a == '+' || a == '-' || a == '*') { return 2 }
+    if (a == '=' && b == '>') || (a == '-' && b == '>') || (a == ':' && b == '=') { return 2 }
+    1
+}
+
+/// Decodes a quoted literal starting at the quote; returns the index after it.
+fn read_quoted(s: [u8], start: u64, base: u64, hex: bool, mut out: Vec<u8>) -> u64 fails { Err } {
+    let q = s[start]
+    let i = start + 1
+    while true {
+        if i >= s.len() || s[i] == '\n' { fail Err { msg: "unterminated string", at: base + start, sure: true } }
+        let c = s[i]
+        if c == q { return i + 1 }
+        if hex {
+            if c == '_' { i += 1; continue }
+            if i + 1 >= s.len() || hexval(c) == 255 || hexval(s[i + 1]) == 255 { fail Err { msg: "bad hex string", at: base + i, sure: true } }
+            out.push(hexval(c) * 16 + hexval(s[i + 1]))
+            i += 2
+            continue
+        }
+        if c != '\\' { out.push(c); i += 1; continue }
+        let e: u8 = if i + 1 < s.len() { s[i + 1] } else { 0 }
+        i += 2
+        if e == 'n' { out.push(10) } else if e == 'r' { out.push(13) } else if e == 't' { out.push(9) }
+        else if e == '\\' || e == '\'' || e == '"' { out.push(e) }
+        else if e == '\n' { }
+        else if e == 'x' || e == 'u' {
+            let n: u64 = if e == 'x' { 2 } else { 4 }
+            let v: u64 = 0
+            for k in 0..n {
+                let h: u8 = if i + k < s.len() { hexval(s[i + k]) } else { 255 }
+                if h == 255 { fail Err { msg: "bad escape", at: base + i, sure: true } }
+                v = v * 16 + h.to_u64()
+            }
+            i += n
+            if e == 'x' || v < 128 { out.push(v.to_u8()) }
+            else if v < 2048 { out.push((192 + v / 64).to_u8()); out.push((128 + v % 64).to_u8()) }
+            else { out.push((224 + v / 4096).to_u8()); out.push((128 + v / 64 % 64).to_u8()); out.push((128 + v % 64).to_u8()) }
+        }
+        else { fail Err { msg: "bad escape", at: base + i, sure: true } }
+    }
+    i
+}
+
+pub struct Lexed { toks: Vec<Tok>, strs: Vec<Vec<u8>> }
+
+/// Str tokens hold an index into `strs`, prefixed `h` for hex literals and `s` for text.
+pub fn lex(src: str, base: u64) -> Lexed fails { Err } {
+    let s: [u8] = src
+    let toks: Vec<Tok> = Vec.with_capacity(s.len() / 5 + 8)
+    let strs: Vec<Vec<u8>> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        let d: u8 = if i + 1 < n { s[i + 1] } else { 0 }
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { i += 1 }
+        else if c == '/' && d == '/' { while i < n && s[i] != '\n' { i += 1 } }
+        else if c == '/' && d == '*' {
+            let at = i
+            i += 2
+            while i + 1 < n && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }
+            if i + 1 >= n { fail Err { msg: "unterminated comment", at: base + at, sure: true } }
+            i += 2
+        }
+        else if is_digit(c) || (c == '.' && is_digit(d)) {
+            let at = i
+            while i < n && (is_word(s[i]) || s[i] == '.' || (s[i] == '-' && (s[i - 1] == 'e' || s[i - 1] == 'E') && !(d == 'x'))) { i += 1 }
+            toks.push(Tok { kind: Kind.Num, text: src[at..i].clone(), at: base + at })
+        }
+        else if is_word(c) {
+            let at = i
+            while i < n && is_word(s[i]) { i += 1 }
+            let hex = src[at..i] == "hex"
+            if i < n && (s[i] == '"' || s[i] == '\'') && (hex || src[at..i] == "unicode") {
+                let bytes: Vec<u8> = []
+                i = read_quoted(s, i, base, hex, mut bytes)?
+                let k = strs.len()
+                toks.push(Tok { kind: Kind.Str, text: if hex { "h$k" } else { "s$k" }, at: base + at })
+                strs.push(move bytes)
+            } else { toks.push(Tok { kind: Kind.Ident, text: src[at..i].clone(), at: base + at }) }
+        }
+        else if c == '"' || c == '\'' {
+            let at = i
+            let bytes: Vec<u8> = []
+            i = read_quoted(s, i, base, false, mut bytes)?
+            let k = strs.len()
+            toks.push(Tok { kind: Kind.Str, text: "s$k", at: base + at })
+            strs.push(move bytes)
+        }
+        else if c >= 128 || c < 32 { fail Err { msg: "unexpected character", at: base + i, sure: true } }
+        else {
+            let len = punct_len(s, i)
+            toks.push(Tok { kind: Kind.Punct, text: src[i..i + len].clone(), at: base + i })
+            i += len
+        }
+    }
+    toks.push(Tok { kind: Kind.Eof, text: "", at: base + n })
+    Lexed { toks, strs }
+}
+
+pub struct Parser { toks: Vec<Tok>, strs: Vec<Vec<u8>>, i: u64, a: Ast, src: str, base: u64, file: u64, contract: u64 }
+
+fn Parser.at(p: Parser) -> u64 { p.toks[p.i].at }
+fn Parser.kind(p: Parser) -> Kind { p.toks[p.i].kind }
+fn Parser.is(p: Parser, t: str) -> bool { p.toks[p.i].text == t && p.toks[p.i].kind != Kind.Str }
+fn Parser.next_is(p: Parser, k: u64, t: str) -> bool { p.i + k < p.toks.len() && p.toks[p.i + k].text == t && p.toks[p.i + k].kind != Kind.Str }
+fn Parser.eat(mut p: Parser, t: str) -> bool { if p.is(t) { p.i += 1; true } else { false } }
+fn Parser.bad<T>(p: Parser, what: str) -> T fails { Err } {
+    fail Err { msg: "expected $what but got '${p.toks[p.i].text}'", at: p.at(), sure: true }
+}
+fn Parser.want(mut p: Parser, t: str) fails { Err } { if !p.eat(t) { p.bad<()>("'$t'")? } }
+
+pub fn is_elem(s: str) -> bool {
+    if s == "address" || s == "bool" || s == "string" || s == "bytes" || s == "uint" || s == "int" || s == "byte" { return true }
+    let (n, step, max) = if s.starts_with("uint") { (4u64, 8u64, 256u64) } else if s.starts_with("int") { (3u64, 8u64, 256u64) } else if s.starts_with("bytes") { (5u64, 1u64, 32u64) } else { return false }
+    let v = std.num.parse_u64(s[n..]) ?? 0
+    v > 0 && v % step == 0 && v <= max && s[n..n + 1] != "0"
+}
+fn reserved(s: str) -> bool {
+    is_elem(s) || " abstract anonymous as assembly break calldata case catch constant constructor continue contract default delete do else emit enum event external fallback false final fixed for function hex if immutable import in indexed interface internal is let library mapping memory modifier new null override payable pragma private public pure receive return returns storage struct switch throw true try type typeof ufixed unchecked unicode using var view virtual while ".contains(" $s ")
+}
+fn Parser.name(mut p: Parser) -> str fails { Err } {
+    if p.kind() != Kind.Ident || (reserved(p.toks[p.i].text) && !p.is("receive") && !p.is("fallback")) { return p.bad<str>("a name")? }
+    let s = p.toks[p.i].text.clone()
+    p.i += 1
+    s
+}
+fn Parser.path(mut p: Parser) -> Vec<str> fails { Err } {
+    let out: Vec<str> = []
+    out.push(p.name()?)
+    while p.eat(".") { out.push(p.name()?) }
+    out
+}
+fn Parser.ex(mut p: Parser, move e: Ex, at: u64) -> u64 { p.a.ex.push(move e); p.a.ex_at.push(at); p.a.ex.len() - 1 }
+fn Parser.st(mut p: Parser, move s: St, at: u64) -> u64 { p.a.st.push(move s); p.a.st_at.push(at); p.a.st.len() - 1 }
+fn Parser.tn(mut p: Parser, move t: Tn, at: u64) -> u64 { p.a.tn.push(move t); p.a.tn_at.push(at); p.a.tn.len() - 1 }
+
+// ── types ────────────────────────────────────────────────────────────────────
+
+fn Parser.elem(mut p: Parser) -> u64 fails { Err } {
+    let at = p.at()
+    let name = p.toks[p.i].text.clone()
+    p.i += 1
+    if name == "address" && p.eat("payable") { return p.tn(Tn.Elem { name: "address payable" }, at) }
+    p.tn(Tn.Elem { name }, at)
+}
+
+fn Parser.ty(mut p: Parser) -> u64 fails { Err } {
+    let at = p.at()
+    let t: u64 = if p.eat("mapping") {
+        p.want("(")?
+        let key = p.ty()?
+        let key_name = if p.is("=>") { "" } else { p.name()? }
+        p.want("=>")?
+        let value = p.ty()?
+        let value_name = if p.is(")") { "" } else { p.name()? }
+        p.want(")")?
+        p.tn(Tn.Map { key, value, key_name, value_name }, at)
+    } else if p.eat("function") {
+        let params = p.params()?
+        let vis = "internal"
+        let mutability = "nonpayable"
+        let rets: Vec<u64> = []
+        while true {
+            if p.eat("external") { vis = "external" } else if p.eat("internal") { vis = "internal" }
+            else if p.eat("view") { mutability = "view" } else if p.eat("pure") { mutability = "pure" } else if p.eat("payable") { mutability = "payable" }
+            else if p.eat("returns") { rets = p.params()?; break }
+            else { break }
+        }
+        p.tn(Tn.Fn { params, rets, vis, mutability }, at)
+    } else if p.kind() == Kind.Ident && is_elem(p.toks[p.i].text) { p.elem()? }
+    else { let names = p.path()?; p.tn(Tn.Path { names }, at) }
+    while p.eat("[") {
+        let len: u64 = if p.is("]") { NONE } else { p.expr()? }
+        p.want("]")?
+        t = p.tn(Tn.Arr { elem: t, len }, at)
+    }
+    t
+}
+
+fn Parser.blank_var(p: Parser) -> Var {
+    Var { name: "", tn: NONE, loc: "", vis: "", at: p.at(), constant: false, immutable: false, transient: false, indexed: false, init: NONE, contract: NONE, file: p.file, over: Over { set: false, paths: [] } }
+}
+/// A parameter or local: type, location, `indexed`, optional name.
+fn Parser.param(mut p: Parser) -> u64 fails { Err } {
+    let v = p.blank_var()
+    v.tn = p.ty()?
+    while true {
+        if p.eat("memory") { v.loc = "memory" } else if p.eat("storage") { v.loc = "storage" } else if p.eat("calldata") { v.loc = "calldata" }
+        else if p.eat("indexed") { v.indexed = true } else { break }
+    }
+    if !p.is(",") && !p.is(")") && !p.is("=") && !p.is(";") { v.at = p.at(); v.name = p.name()? }
+    p.a.vars.push(move v)
+    p.a.vars.len() - 1
+}
+fn Parser.params(mut p: Parser) -> Vec<u64> fails { Err } {
+    p.want("(")?
+    let out: Vec<u64> = []
+    while !p.is(")") { if out.len() > 0 { p.want(",")? }; out.push(p.param()?) }
+    p.want(")")?
+    out
+}
+
+// ── expressions ──────────────────────────────────────────────────────────────
+
+fn Parser.expr(mut p: Parser) -> u64 fails { Err } {
+    let at = p.at()
+    let a = p.binary(0)?
+    if p.eat("?") {
+        let x = p.expr()?
+        p.want(":")?
+        let y = p.expr()?
+        return p.ex(Ex.Cond { c: a, a: x, b: y }, at)
+    }
+    let t = p.toks[p.i].text.clone()
+    if p.kind() == Kind.Punct && (t == "=" || (t.ends_with("=") && t != "==" && t != "!=" && t != "<=" && t != ">=")) {
+        p.i += 1
+        let b = p.expr()?
+        return p.ex(Ex.Assign { op: t[..t.len() - 1].clone(), a, b }, at)
+    }
+    a
+}
+fn prec(t: str) -> u64 {
+    if t == "||" { 1 } else if t == "&&" { 2 } else if t == "==" || t == "!=" { 3 } else if t == "<" || t == ">" || t == "<=" || t == ">=" { 4 }
+    else if t == "|" { 5 } else if t == "^" { 6 } else if t == "&" { 7 } else if t == "<<" || t == ">>" { 8 } else if t == "+" || t == "-" { 9 }
+    else if t == "*" || t == "/" || t == "%" { 10 } else if t == "**" { 11 } else { 0 }
+}
+fn Parser.binary(mut p: Parser, min: u64) -> u64 fails { Err } {
+    let at = p.at()
+    let a = p.unary()?
+    while p.kind() == Kind.Punct {
+        let k = prec(p.toks[p.i].text)
+        if k == 0 || k <= min { break }
+        let op = p.toks[p.i].text.clone()
+        p.i += 1
+        let b = p.binary(if op == "**" { k - 1 } else { k })?
+        a = p.ex(Ex.Bin { op, a, b }, at)
+    }
+    a
+}
+fn Parser.unary(mut p: Parser) -> u64 fails { Err } {
+    let at = p.at()
+    if p.is("!") || p.is("~") || p.is("-") || p.is("++") || p.is("--") || p.is("delete") {
+        let op = p.toks[p.i].text.clone()
+        p.i += 1
+        let a = p.unary()?
+        return p.ex(Ex.Un { op, a }, at)
+    }
+    p.postfix()?
+}
+fn Parser.args(mut p: Parser, close: str) -> Vec<u64> fails { Err } {
+    let out: Vec<u64> = []
+    while !p.is(close) { if out.len() > 0 { p.want(",")? }; out.push(p.expr()?) }
+    p.want(close)?
+    out
+}
+/// `name: value, ...` up to and including `}`.
+fn Parser.named(mut p: Parser, mut names: Vec<str>) -> Vec<u64> fails { Err } {
+    let out: Vec<u64> = []
+    while !p.is("}") {
+        if out.len() > 0 { p.want(",")? }
+        names.push(p.name()?)
+        p.want(":")?
+        out.push(p.expr()?)
+    }
+    p.want("}")?
+    out
+}
+fn Parser.postfix(mut p: Parser) -> u64 fails { Err } {
+    let at = p.at()
+    let e = p.primary()?
+    while true {
+        if p.eat(".") {
+            let name = if p.eat("address") { "address" } else { p.name()? }
+            e = p.ex(Ex.Member { base: e, name }, at)
+        } else if p.eat("[") {
+            if p.eat("]") {
+                // `T[]` used as an expression: abi.decode's types, or `new`
+                let t = p.as_type(e, at)?
+                let a = p.tn(Tn.Arr { elem: t, len: NONE }, at)
+                e = p.ex(Ex.Type { ty: a }, at)
+                continue
+            }
+            let from: u64 = if p.is(":") { NONE } else { p.expr()? }
+            if p.eat(":") {
+                let to: u64 = if p.is("]") { NONE } else { p.expr()? }
+                p.want("]")?
+                e = p.ex(Ex.Slice { base: e, from, to }, at)
+            } else { p.want("]")?; e = p.ex(Ex.Index { base: e, key: from }, at) }
+        } else if p.is("{") && p.i + 2 < p.toks.len() && p.toks[p.i + 1].kind == Kind.Ident && p.next_is(2, ":") {
+            p.i += 1
+            let names: Vec<str> = []
+            let args = p.named(mut names)?
+            e = p.ex(Ex.Opts { f: e, names, args }, at)
+        } else if p.eat("(") {
+            let names: Vec<str> = []
+            let args: Vec<u64> = if p.eat("{") { let v = p.named(mut names)?; p.want(")")?; v } else { p.args(")")? }
+            e = p.ex(Ex.Call { f: e, args, names }, at)
+        } else if p.is("++") || p.is("--") {
+            let op = p.toks[p.i].text.clone()
+            p.i += 1
+            e = p.ex(Ex.Post { op, a: e }, at)
+        } else { break }
+    }
+    e
+}
+/// Reads an expression back as a type name (`Foo`, `A.B`, `uint8`).
+fn Parser.as_type(mut p: Parser, e: u64, at: u64) -> u64 fails { Err } {
+    let names: Vec<str> = []
+    let x = e
+    while true {
+        let up: u64 = match p.a.ex[x] {
+            .Type { ty } => return ty
+            .Name { name } => { names.push(name.clone()); NONE }
+            .Member { base, name } => { names.push(name.clone()); base }
+            .Index { base, key } => {
+                let k = key
+                let b = base
+                let elem = p.as_type(b, at)?
+                return p.tn(Tn.Arr { elem, len: k }, at)
+            }
+            _ => fail Err { msg: "expected a type", at, sure: true }
+        }
+        if up == NONE { break }
+        x = up
+    }
+    names.reverse()
+    p.tn(Tn.Path { names }, at)
+}
+fn Parser.primary(mut p: Parser) -> u64 fails { Err } {
+    let at = p.at()
+    if p.kind() == Kind.Num {
+        let text = p.toks[p.i].text.clone()
+        p.i += 1
+        let unit = ""
+        if p.kind() == Kind.Ident && " wei gwei ether seconds minutes hours days weeks ".contains(" ${p.toks[p.i].text} ") { unit = p.toks[p.i].text.clone(); p.i += 1 }
+        return p.ex(Ex.Num { text, unit }, at)
+    }
+    if p.kind() == Kind.Str {
+        let hex = p.toks[p.i].text.starts_with("h")
+        let s: Vec<u8> = []
+        while p.kind() == Kind.Str {
+            if p.toks[p.i].text.starts_with("h") != hex { return p.bad<u64>("the same kind of string")? }
+            let k = std.num.parse_u64(p.toks[p.i].text[1..]) ?? 0
+            s.push_bytes(p.strs[k])
+            p.i += 1
+        }
+        return p.ex(Ex.Str { s, hex }, at)
+    }
+    if p.eat("(") {
+        let items: Vec<u64> = []
+        let expect = true
+        while !p.is(")") {
+            if p.eat(",") { if expect { items.push(NONE) }; expect = true; continue }
+            if !expect { return p.bad<u64>("','")? }
+            items.push(p.expr()?)
+            expect = false
+        }
+        if expect { items.push(NONE) }
+        p.want(")")?
+        if items.len() == 1 && items[0] == NONE { items.clear() }
+        return p.ex(Ex.Tuple { items }, at)
+    }
+    if p.eat("[") { let items = p.args("]")?; return p.ex(Ex.Arr { items }, at) }
+    if p.eat("true") { return p.ex(Ex.Bool { v: true }, at) }
+    if p.eat("false") { return p.ex(Ex.Bool { v: false }, at) }
+    if p.eat("new") { let ty = p.ty()?; return p.ex(Ex.New { ty }, at) }
+    if p.is("type") && p.next_is(1, "(") {
+        p.i += 2
+        let ty = p.ty()?
+        p.want(")")?
+        return p.ex(Ex.TypeOf { ty }, at)
+    }
+    if p.eat("payable") { let ty = p.tn(Tn.Elem { name: "address payable" }, at); return p.ex(Ex.Type { ty }, at) }
+    if p.kind() == Kind.Ident && is_elem(p.toks[p.i].text) { let ty = p.elem()?; return p.ex(Ex.Type { ty }, at) }
+    let name = p.name()?
+    p.ex(Ex.Name { name }, at)
+}
+
+// ── statements ───────────────────────────────────────────────────────────────
+
+/// Does a declaration start here? `T.U[..] [memory] name`, an elementary type, a mapping or a function type.
+fn Parser.decl_ahead(p: Parser) -> bool {
+    if p.is("mapping") || p.is("function") { return true }
+    if p.kind() != Kind.Ident || p.is("delete") || p.is("new") { return false }
+    let k = p.i + 1
+    if is_elem(p.toks[p.i].text) { if p.toks[k].text == "payable" { return true } }
+    else { while p.toks[k].text == "." && p.toks[k + 1].kind == Kind.Ident { k += 2 } }
+    while p.toks[k].text == "[" && p.toks[k].kind == Kind.Punct {
+        let depth: u64 = 0
+        while p.toks[k].kind != Kind.Eof {
+            if p.toks[k].text == "[" { depth += 1 } else if p.toks[k].text == "]" { depth -= 1; if depth == 0 { break } }
+            k += 1
+        }
+        if p.toks[k].kind == Kind.Eof { return false }
+        k += 1
+    }
+    p.toks[k].kind == Kind.Ident
+}
+fn Parser.simple(mut p: Parser) -> u64 fails { Err } {
+    let at = p.at()
+    if p.decl_ahead() {
+        let v = p.param()?
+        let init: u64 = if p.eat("=") { p.expr()? } else { NONE }
+        let vars: Vec<u64> = []
+        vars.push(v)
+        return p.st(St.Var { vars, init }, at)
+    }
+    if p.is("(") {
+        let save = p.i
+        p.i += 1
+        while p.eat(",") { }
+        let decl = p.decl_ahead()
+        p.i = save
+        if decl {
+            p.i += 1
+            let vars: Vec<u64> = []
+            while true {
+                if p.is(",") || p.is(")") { vars.push(NONE) } else { vars.push(p.param()?) }
+                if p.eat(")") { break }
+                p.want(",")?
+            }
+            p.want("=")?
+            let init = p.expr()?
+            return p.st(St.Var { vars, init }, at)
+        }
+    }
+    let e = p.expr()?
+    p.st(St.Expr { e }, at)
+}
+fn Parser.block(mut p: Parser, unchecked: bool) -> u64 fails { Err } {
+    let at = p.at()
+    p.want("{")?
+    let items: Vec<u64> = []
+    while !p.eat("}") { items.push(p.stmt()?) }
+    p.st(St.Block { items, unchecked }, at)
+}
+fn Parser.paren(mut p: Parser) -> u64 fails { Err } { p.want("(")?; let e = p.expr()?; p.want(")")?; e }
+fn Parser.stmt(mut p: Parser) -> u64 fails { Err } {
+    let at = p.at()
+    if p.is("{") { return p.block(false)? }
+    if p.eat("unchecked") { return p.block(true)? }
+    if p.eat("if") {
+        let c = p.paren()?
+        let a = p.stmt()?
+        let b: u64 = if p.eat("else") { p.stmt()? } else { NONE }
+        return p.st(St.If { c, a, b }, at)
+    }
+    if p.eat("while") { let c = p.paren()?; let body = p.stmt()?; return p.st(St.While { c, body }, at) }
+    if p.eat("do") {
+        let body = p.stmt()?
+        p.want("while")?
+        let c = p.paren()?
+        p.want(";")?
+        return p.st(St.DoWhile { c, body }, at)
+    }
+    if p.eat("for") {
+        p.want("(")?
+        let init: u64 = if p.is(";") { NONE } else { p.simple()? }
+        p.want(";")?
+        let c: u64 = if p.is(";") { NONE } else { p.expr()? }
+        p.want(";")?
+        let post: u64 = if p.is(")") { NONE } else { p.expr()? }
+        p.want(")")?
+        let body = p.stmt()?
+        return p.st(St.For { init, c, post, body }, at)
+    }
+    if p.eat("try") {
+        let call = p.expr()?
+        let rets: Vec<u64> = if p.eat("returns") { p.params()? } else { [] }
+        let body = p.block(false)?
+        let catches: Vec<Catch> = []
+        while p.eat("catch") {
+            let name = if p.kind() == Kind.Ident { p.name()? } else { "" }
+            let params: Vec<u64> = if p.is("(") { p.params()? } else { [] }
+            catches.push(Catch { name, params, body: p.block(false)? })
+        }
+        if catches.len() == 0 { return p.bad<u64>("'catch'")? }
+        return p.st(St.Try { call, rets, body, catches }, at)
+    }
+    if p.eat("assembly") {
+        if p.kind() == Kind.Str { p.i += 1 }
+        if p.eat("(") { while !p.eat(")") { if p.kind() == Kind.Eof { return p.bad<u64>("')'")? }; p.i += 1 } }
+        if !p.is("{") { return p.bad<u64>("'{'")? }
+        let from = p.at() - p.base
+        let depth: u64 = 0
+        while true {
+            if p.kind() == Kind.Eof { return p.bad<u64>("'}'")? }
+            if p.is("{") { depth += 1 } else if p.is("}") { depth -= 1 }
+            p.i += 1
+            if depth == 0 { break }
+        }
+        let to = p.toks[p.i - 1].at + 1 - p.base
+        let text = p.src[from..to].clone()
+        return p.st(St.Asm { text }, at + 0)
+    }
+    if p.is("_") && p.next_is(1, ";") { p.i += 2; return p.st(St.Hole, at) }
+    let s: u64 = if p.eat("break") { p.st(St.Break, at) } else if p.eat("continue") { p.st(St.Continue, at) }
+        else if p.eat("return") { let e: u64 = if p.is(";") { NONE } else { p.expr()? }; p.st(St.Return { e }, at) }
+        else if p.eat("emit") { let e = p.expr()?; p.st(St.Emit { e }, at) }
+        else if p.is("revert") && p.toks[p.i + 1].kind == Kind.Ident { p.i += 1; let e = p.expr()?; p.st(St.Revert { e }, at) }
+        else { p.simple()? }
+    p.want(";")?
+    s
+}
+
+// ── definitions ──────────────────────────────────────────────────────────────
+
+fn Parser.invoke(mut p: Parser) -> Invoke fails { Err } {
+    let at = p.at()
+    let path = p.path()?
+    let called = p.eat("(")
+    let args: Vec<u64> = if called { p.args(")")? } else { [] }
+    Invoke { path, args, called, at }
+}
+fn Parser.over(mut p: Parser) -> Over fails { Err } {
+    let o = Over { set: true, paths: [] }
+    if p.eat("(") { while !p.eat(")") { o.paths.push(p.path()?); let _ = p.eat(",") } }
+    o
+}
+fn Parser.func(mut p: Parser, kind: str) -> u64 fails { Err } {
+    let at = p.at()
+    let name = if kind == "function" || kind == "modifier" { p.name()? } else { "" }
+    let f = Fn { name, kind: kind.clone(), params: [], rets: [], vis: "", mutability: "nonpayable", invokes: [], body: NONE, contract: p.contract, file: p.file, at, open: false, over: Over { set: false, paths: [] } }
+    if kind != "modifier" || p.is("(") { f.params = p.params()? }
+    while !p.is("{") && !p.is(";") {
+        if f.mutability != "nonpayable" && (p.is("view") || p.is("pure") || p.is("payable")) { fail Err { msg: "State mutability already specified as ${f.mutability}", at: p.at(), sure: true } }
+        if f.vis != "" && (p.is("external") || p.is("public") || p.is("internal") || p.is("private")) { fail Err { msg: "Visibility already specified as ${f.vis}", at: p.at(), sure: true } }
+        if p.eat("external") { f.vis = "external" } else if p.eat("public") { f.vis = "public" } else if p.eat("internal") { f.vis = "internal" } else if p.eat("private") { f.vis = "private" }
+        else if p.eat("view") { f.mutability = "view" } else if p.eat("pure") { f.mutability = "pure" } else if p.eat("payable") { f.mutability = "payable" }
+        else if p.eat("virtual") { f.open = true }
+        else if p.eat("override") { f.over = p.over()? }
+        else if p.eat("returns") { f.rets = p.params()? }
+        else { f.invokes.push(p.invoke()?) }
+    }
+    if kind == "function" && f.vis == "" && f.contract != NONE { fail Err { msg: "No visibility specified for ${f.name}", at, sure: true } }
+    if !p.eat(";") { f.body = p.block(false)? }
+    p.a.fns.push(move f)
+    p.a.fns.len() - 1
+}
+fn Parser.event(mut p: Parser) -> Event fails { Err } {
+    let name = p.name()?
+    let params = p.params()?
+    let anonymous = p.eat("anonymous")
+    p.want(";")?
+    Event { name, params, anonymous, contract: p.contract, file: p.file }
+}
+fn Parser.using(mut p: Parser) fails { Err } {
+    let u = Using { paths: [], ops: [], braces: p.eat("{"), tn: NONE, global: false, file: p.file, contract: p.contract, at: p.at() }
+    while true {
+        u.paths.push(p.path()?)
+        let op = ""
+        if u.braces && p.eat("as") { op = p.toks[p.i].text.clone(); p.i += 1 }
+        u.ops.push(move op)
+        if !u.braces || !p.eat(",") { break }
+    }
+    if u.braces { p.want("}")? }
+    p.want("for")?
+    if !p.eat("*") { u.tn = p.ty()? }
+    u.global = p.eat("global")
+    p.want(";")?
+    p.a.usings.push(move u)
+}
+/// A definition allowed both in a file and in a contract. False if there is none here.
+fn Parser.common(mut p: Parser, mut out: Vec<(str, Decl)>) -> bool fails { Err } {
+    if p.eat("struct") {
+        let name = p.name()?
+        p.want("{")?
+        let fields: Vec<u64> = []
+        while !p.eat("}") { fields.push(p.param()?); p.want(";")? }
+        p.a.structs.push(Struct { name: name.clone(), fields, contract: p.contract, file: p.file })
+        out.push((name, Decl.Struct { id: p.a.structs.len() - 1 }))
+    } else if p.eat("enum") {
+        let name = p.name()?
+        p.want("{")?
+        let items: Vec<str> = []
+        while !p.eat("}") { if items.len() > 0 { p.want(",")? }; items.push(p.name()?) }
+        p.a.enums.push(Enum { name: name.clone(), items, contract: p.contract })
+        out.push((name, Decl.Enum { id: p.a.enums.len() - 1 }))
+    } else if p.eat("event") {
+        let e = p.event()?
+        let name = e.name.clone()
+        p.a.events.push(move e)
+        out.push((name, Decl.Event { id: p.a.events.len() - 1 }))
+    } else if p.is("error") && p.toks[p.i + 1].kind == Kind.Ident && p.next_is(2, "(") {
+        p.i += 1
+        let e = p.event()?
+        let name = e.name.clone()
+        p.a.errors.push(move e)
+        out.push((name, Decl.Error { id: p.a.errors.len() - 1 }))
+    } else if p.eat("type") {
+        let name = p.name()?
+        p.want("is")?
+        let tn = p.ty()?
+        p.want(";")?
+        p.a.udvts.push(Udvt { name: name.clone(), tn, contract: p.contract, file: p.file })
+        out.push((name, Decl.Udvt { id: p.a.udvts.len() - 1 }))
+    } else if p.eat("using") { p.using()? }
+    else { return false }
+    true
+}
+fn Parser.state_var(mut p: Parser) -> u64 fails { Err } {
+    let v = p.blank_var()
+    v.contract = p.contract
+    v.tn = p.ty()?
+    while true {
+        if p.eat("public") { v.vis = "public" } else if p.eat("private") { v.vis = "private" } else if p.eat("internal") { v.vis = "internal" }
+        else if p.eat("constant") { v.constant = true } else if p.eat("immutable") { v.immutable = true }
+        else if p.is("transient") && p.toks[p.i + 1].kind == Kind.Ident { p.i += 1; v.transient = true }
+        else if p.eat("override") { v.over = p.over()? }
+        else { break }
+    }
+    v.at = p.at()
+    v.name = p.name()?
+    if p.eat("=") { v.init = p.expr()? } else if v.constant { fail Err { msg: "Uninitialized \"constant\" variable: ${v.name}", at: v.at, sure: true } }
+    p.want(";")?
+    p.a.vars.push(move v)
+    p.a.vars.len() - 1
+}
+fn Parser.contract(mut p: Parser, kind: str) -> (str, Decl) fails { Err } {
+    let at = p.at()
+    let name = p.name()?
+    let id = p.a.contracts.len()
+    let c = Contract { name: name.clone(), kind: kind.clone(), bases: [], decls: [], vars: [], fns: [], file: p.file, at }
+    if p.eat("is") { while true { c.bases.push(p.invoke()?); if !p.eat(",") { break } } }
+    // hold the index while the body is read: nothing nests contracts
+    p.a.contracts.push(Contract { name: name.clone(), kind: kind.clone(), bases: [], decls: [], vars: [], fns: [], file: p.file, at })
+    p.contract = id
+    p.want("{")?
+    while !p.eat("}") {
+        if p.common(mut c.decls)? { continue }
+        let k = if p.eat("function") { "function" } else if p.eat("modifier") { "modifier" } else if p.eat("constructor") { "constructor" }
+            else if p.is("receive") && p.next_is(1, "(") { p.i += 1; "receive" } else if p.is("fallback") && p.next_is(1, "(") { p.i += 1; "fallback" } else { "" }
+        // a state variable may have a function type: `function (..) ..`
+        if k == "function" && p.is("(") { p.i -= 1; k = "" }
+        if k != "" {
+            let f = p.func(k)?
+            if k == "function" || k == "modifier" { c.decls.push((p.a.fns[f].name.clone(), Decl.Fn { id: f })) }
+            c.fns.push(f)
+        } else {
+            let v = p.state_var()?
+            c.decls.push((p.a.vars[v].name.clone(), Decl.Var { id: v }))
+            c.vars.push(v)
+        }
+    }
+    p.contract = NONE
+    p.a.contracts[id] = move c
+    (name, Decl.Contract { id })
+}
+fn Parser.import(mut p: Parser) -> Import fails { Err } {
+    let m = Import { path: "", names: [], alias: "", at: p.at() }
+    if p.eat("{") {
+        while !p.eat("}") {
+            if m.names.len() > 0 { p.want(",")? }
+            let a = p.name()?
+            let b = if p.eat("as") { p.name()? } else { a.clone() }
+            m.names.push((a, b))
+        }
+        if !p.eat("from") { return p.bad<Import>("'from'")? }
+    } else if p.eat("*") { p.want("as")?; m.alias = p.name()?; if !p.eat("from") { return p.bad<Import>("'from'")? } }
+    if p.kind() != Kind.Str { return p.bad<Import>("a path")? }
+    let k = std.num.parse_u64(p.toks[p.i].text[1..]) ?? 0
+    m.path = std.text.from_utf8_slice(p.strs[k]) ?? ""
+    p.i += 1
+    if p.eat("as") { m.alias = p.name()? }
+    p.want(";")?
+    m
+}
+
+/// Does `0.8.38` satisfy the range? Comparators, `^`, `~`, `-` ranges and `||`.
+fn pragma_ok(text: str) -> bool {
+    let me: u64 = 8_038
+    for alt in text.split("||") {
+        let ok = true
+        let hyphen = alt.contains(" - ")
+        let b: Vec<u8> = std.bytes.of_str(alt)
+        let i: u64 = 0
+        let nth: u64 = 0
+        while i < b.len() {
+            if b[i] == ' ' || (hyphen && b[i] == '-') { i += 1; continue }
+            let op = ""
+            while i < b.len() && !is_digit(b[i]) && b[i] != 'x' && b[i] != '*' { if b[i] != ' ' && b[i] != 'v' { op.push_byte(b[i]) }; i += 1 }
+            let part: [u64; 3] = [0, 0, 0]
+            let n: u64 = 0
+            while i < b.len() && n < 3 {
+                if !is_digit(b[i]) { break }
+                while i < b.len() && is_digit(b[i]) { part[n] = part[n] * 10 + (b[i] - '0').to_u64(); i += 1 }
+                n += 1
+                if i < b.len() && b[i] == '.' { i += 1 } else { break }
+            }
+            while i < b.len() && (b[i] == 'x' || b[i] == '*' || b[i] == '.') { i += 1 }
+            let lo = part[0] * 1_000_000 + part[1] * 1000 + part[2]
+            let hi: u64 = if n < 2 { (part[0] + 1) * 1_000_000 } else if n < 3 { lo + 1000 } else { lo + 1 }
+            let top: u64 = if part[0] > 0 { (part[0] + 1) * 1_000_000 } else { (part[1] + 1) * 1000 }
+            let good = if hyphen { if nth == 0 { me >= lo } else { me < hi } }
+                else if op == ">=" { me >= lo } else if op == ">" { me >= hi } else if op == "<" { me < lo } else if op == "<=" { me < hi }
+                else if op == "^" { me >= lo && me < top } else if op == "~" { me >= lo && me < (part[1] + 1) * 1000 + part[0] * 1_000_000 } else { n == 0 || (me >= lo && me < hi) }
+            ok = ok && good
+            nth += 1
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Parses one file into the shared tree.
+pub fn parse_file(move a: Ast, name: str, src: str, base: u64) -> Ast fails { Err } {
+    let Lexed { toks, strs } = lex(src, base)?
+    let file = a.files.len()
+    let p = Parser { toks, strs, i: 0, a: move a, src: src.clone(), base, file, contract: NONE }
+    p.a.files.push(File { name: name.clone(), base, imports: [], decls: [] })
+    let decls: Vec<(str, Decl)> = []
+    let imports: Vec<Import> = []
+    while p.kind() != Kind.Eof {
+        if p.eat("pragma") {
+            let at = p.at()
+            let sol = p.is("solidity")
+            let from = p.toks[p.i + 1].at - base
+            let what = p.toks[p.i].text.clone()
+            while !p.is(";") { if p.kind() == Kind.Eof { return p.bad<Ast>("';'")? }; p.i += 1 }
+            let to = p.at() - base
+            p.i += 1
+            if sol && !pragma_ok(src[from..to].clone()) { fail Err { msg: "this compiler is 0.8.38, and the pragma wants ${src[from..to]}", at, sure: true } }
+            if what != "solidity" && what != "abicoder" && what != "experimental" { fail Err { msg: "Unknown pragma $what", at, sure: true } }
+            if what == "experimental" { fail Err { msg: "pragma experimental", at, sure: false } }
+        }
+        else if p.eat("import") { imports.push(p.import()?) }
+        else if p.common(mut decls)? { }
+        else if p.is("abstract") || p.is("contract") || p.is("interface") || p.is("library") {
+            let kind = p.toks[p.i].text.clone()
+            p.i += 1
+            if kind == "abstract" { p.want("contract")? }
+            decls.push(p.contract(kind)?)
+        }
+        else if p.is("function") && !p.next_is(1, "(") { p.i += 1; let f = p.func("function")?; decls.push((p.a.fns[f].name.clone(), Decl.Fn { id: f })) }
+        else {
+            let v = p.state_var()?
+            if !p.a.vars[v].constant { fail Err { msg: "only constants may stand outside a contract", at: p.a.vars[v].at, sure: true } }
+            decls.push((p.a.vars[v].name.clone(), Decl.Var { id: v }))
+        }
+    }
+    p.a.files[file].decls = move decls
+    p.a.files[file].imports = move imports
+    let Parser { a: done, .. } = move p
+    done
+}

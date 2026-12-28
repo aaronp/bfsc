@@ -1,0 +1,6 @@
+/// The `bfsc` command as a native program: the compiler is inside, no wasm and no Node.
+Package {
+    name: "bfsc_cmd"
+    src: "."
+    deps: [Dep { name: "bfsc", caps: [] }]
+}

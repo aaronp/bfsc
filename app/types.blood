@@ -1,0 +1,344 @@
+namespace bfsc
+
+pub const LS: u64 = 1
+pub const LM: u64 = 2
+pub const LC: u64 = 3
+pub const DYN: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy, Eq, Hash, Show) pub enum Mg {
+    Msg, Block, Tx, Abi, Encode, EncodePacked, EncodeSel, EncodeSig, EncodeCall, Decode, Keccak, Sha256, Ripemd, Ecrecover, AddMod, MulMod
+    Require, Assert, Revert, BlockHash, BlobHash, GasLeft, SelfDestruct, Call, Static, Delegate, Send, Transfer, Push, Pop, Concat, Wrap, Unwrap, Erc7201
+}
+@derive(Copy, Eq, Hash, Show) pub enum Ty {
+    Uint { bits: u64 }, Int { bits: u64 }, Bool, Addr, Pay, FixB { n: u64 }, Bytes { loc: u64 }, Str { loc: u64 }
+    Arr { elem: u64, len: u64, loc: u64 }, Struct { id: u64, loc: u64 }, Map { k: u64, v: u64 }, Contract { id: u64 }, Enum { id: u64 }, Udvt { id: u64 }
+    Fi { sig: u64 }, Fe { sig: u64 }, Rat { id: u64 }, Lit { id: u64 }, Tuple { id: u64 }, Meta { t: u64 }, Info { t: u64 }, Fns { id: u64 }
+    Magic { m: Mg }, Module { id: u64 }, Event { id: u64 }, Error { id: u64 }, Super { id: u64 }, New { t: u64 }, Void
+}
+@derive(Eq) pub struct Sig { params: Vec<u64>, rets: Vec<u64>, mutability: str }
+@derive(Copy) pub struct Rat { neg: bool, num: uint.U512, den: uint.U512, hex: u64 }
+
+pub const U256: u64 = 0
+pub const BOOL: u64 = 1
+pub const ADDR: u64 = 2
+pub const B32: u64 = 3
+pub const BYTES: u64 = 4
+pub const STR: u64 = 5
+pub const VOID: u64 = 6
+pub const B4: u64 = 7
+pub const U8: u64 = 8
+pub const I256: u64 = 9
+pub const PAY: u64 = 10
+pub const CBYTES: u64 = 11
+pub const B20: u64 = 12
+
+/// A value: its type and the words that hold it.
+pub struct Val { ty: u64, w: Vec<u64> }
+/// Functions a name may mean. `own`: bound first argument. ext: called through an address (in `w`).
+pub struct FnSet { cands: Vec<u64>, ext: bool, own: Option<Val>, fixed: bool }
+/// A candidate at or above this is a public variable's getter.
+pub const GETTER: u64 = 0x1_0000_0000
+
+pub struct Types {
+    list: Vec<Ty>, map: Map<Ty, u64>, sigs: Vec<Sig>, tuples: Vec<Vec<u64>>, rats: Vec<Rat>, lits: Vec<Vec<u8>>, sets: Vec<FnSet>, names: Map<u64, u64>
+}
+pub fn Types.of(mut t: Types, ty: Ty) -> u64 {
+    if t.map.lookup(ty) is .Some(i) { return i }
+    t.list.push(ty)
+    let i = t.list.len() - 1
+    t.map.insert(ty, i)
+    i
+}
+pub fn Types.new() -> Types {
+    let t = Types { list: [], map: Map.new(), sigs: [], tuples: [], rats: [], lits: [], sets: [], names: Map.new() }
+    for x in [Ty.Uint { bits: 256 }, Ty.Bool, Ty.Addr, Ty.FixB { n: 32 }, Ty.Bytes { loc: LM }, Ty.Str { loc: LM }, Ty.Void, Ty.FixB { n: 4 }, Ty.Uint { bits: 8 }, Ty.Int { bits: 256 }, Ty.Pay, Ty.Bytes { loc: LC }, Ty.FixB { n: 20 }] { let _ = t.of(x) }
+    t
+}
+pub fn Types.sig(mut t: Types, move s: Sig) -> u64 {
+    for i in 0..t.sigs.len() { if t.sigs[i] == s { return i } }
+    t.sigs.push(move s)
+    t.sigs.len() - 1
+}
+pub fn Types.rat(mut t: Types, r: Rat) -> u64 { t.rats.push(r); let id = t.rats.len() - 1; t.of(Ty.Rat { id }) }
+pub fn Types.set(mut t: Types, move s: FnSet) -> u64 { t.sets.push(move s); let id = t.sets.len() - 1; t.of(Ty.Fns { id }) }
+pub fn Types.tuple(mut t: Types, move v: Vec<u64>) -> u64 {
+    for i in 0..t.tuples.len() { if t.tuples[i] == v { return t.of(Ty.Tuple { id: i }) } }
+    t.tuples.push(move v)
+    let id = t.tuples.len() - 1
+    t.of(Ty.Tuple { id })
+}
+/// The same type kept in `loc` (reference types only; others are unchanged).
+pub fn Types.at(mut t: Types, ty: u64, loc: u64) -> u64 {
+    match t.list[ty] {
+        .Bytes { .. } => t.of(Ty.Bytes { loc })
+        .Str { .. } => t.of(Ty.Str { loc })
+        .Arr { elem, len, .. } => t.of(Ty.Arr { elem, len, loc })
+        .Struct { id, .. } => t.of(Ty.Struct { id, loc })
+        _ => ty
+    }
+}
+pub fn Types.loc(t: Types, ty: u64) -> u64 {
+    match t.list[ty] { .Bytes { loc } | .Str { loc } | .Arr { loc, .. } | .Struct { loc, .. } => loc, .Map { .. } => LS, _ => 0 }
+}
+pub fn Types.is_value(t: Types, ty: u64) -> bool {
+    match t.list[ty] { .Uint { .. } | .Int { .. } | .Bool | .Addr | .Pay | .FixB { .. } | .Contract { .. } | .Enum { .. } | .Udvt { .. } | .Fi { .. } | .Fe { .. } => true, _ => false }
+}
+pub fn Types.is_bytes(t: Types, ty: u64) -> bool { t.list[ty] is .Bytes { .. } | .Str { .. } }
+/// How many words hold a value of this type on the stack.
+pub fn Types.words(t: Types, ty: u64) -> u64 {
+    match t.list[ty] {
+        .Bytes { loc } | .Str { loc } => if loc == LC { 2 } else { 1 }
+        .Arr { len, loc, .. } => if loc == LC && len == DYN { 2 } else { 1 }
+        .Fe { .. } => 2
+        .Tuple { id } => { let n: u64 = 0; for x in t.tuples[id] { if x != NONE { n += t.words(x) } }; n }
+        .Void | .Rat { .. } | .Lit { .. } | .Meta { .. } | .Info { .. } | .Fns { .. } | .Magic { .. } | .Module { .. } | .Event { .. } | .Error { .. } | .Super { .. } | .New { .. } => 0
+        _ => 1
+    }
+}
+
+pub fn dec(v: uint.U512) -> str {
+    let buf: [u8; 160] = [0u8; 160]
+    let n = v.format_dec_into(mut buf) ?? 0
+    std.text.from_utf8_slice(buf[..n]) ?? ""
+}
+pub fn hex(v: uint.U256) -> str { "0x${std.text.to_hex(v.to_be_bytes().to_vec())}" }
+pub fn low_mask(bits: u64) -> uint.U256 { if bits == 0 { uint.U256.ZERO } else { uint.U256.MAX.wrapping_shr(256 - bits) } }
+pub fn high_mask(bytes: u64) -> uint.U256 { uint.U256.MAX.wrapping_shl(256 - 8 * bytes) }
+
+// ── the compiler's state for one object (a contract's constructor or its runtime) ───────────────────────────────
+
+pub struct Local { name: str, ty: u64, v: Vec<u64> }
+struct Hole { f: u64, k: u64, lo: u64, hi: u64, exit: u64 }
+pub struct C {
+    t: Types, ir: Ir, d: u64, creation: bool
+    /// an abstract contract, lowered only to learn which errors and events it uses
+    dry: bool
+    contract: u64, file: u64, at: u64
+    locals: Vec<Local>, floor: u64, unchecked: bool
+    todo: Vec<u64>, asked: Set<u64>, made: Set<str>
+    rets: Vec<u64>, now: u64, exit: u64, brk: u64, cont: u64, holes: Vec<Hole>
+    slots: Map<u64, (u64, u64)>, imms: Vec<u64>, objs: Vec<(u64, bool)>
+    fields: Map<u64, Vec<u64>>, places: Map<u64, Vec<(u64, u64, u64)>>
+    events: Vec<u64>, errors: Vec<u64>
+    /// the function being lowered (its modifiers included), whose `view` or `pure` must hold; NONE elsewhere
+    own: u64
+    /// where the innermost scope's locals begin
+    scope: u64
+    /// variables that are storage or calldata pointers and may not point anywhere yet
+    unset: Vec<u64>
+    /// where the call just lowered pushed an element to, if that is what it did
+    pushed: Vec<Lv>
+    /// the same at the innermost loop's `break`s and `continue`s
+    jumps: Vec<u64>
+}
+pub fn C.no<T>(c: C, msg: str) -> T fails { Err } { fail Err { msg: msg.clone(), at: c.at, sure: false } }
+pub fn C.wrong<T>(c: C, msg: str) -> T fails { Err } { fail Err { msg: msg.clone(), at: c.at, sure: true } }
+pub fn C.ty(c: C, t: u64) -> Ty { c.t.list[t] }
+
+pub fn C.tn(mut c: C, a: Ast, tn: u64, contract: u64, file: u64, loc: u64) -> u64 fails { Err } {
+    match a.tn[tn] {
+        .Elem { name } => {
+            if name == "address" { return ADDR }
+            if name == "address payable" { return PAY }
+            if name == "bool" { return BOOL }
+            if name == "string" { return c.t.of(Ty.Str { loc }) }
+            if name == "bytes" { return c.t.of(Ty.Bytes { loc }) }
+            if name == "uint" { return U256 }
+            if name == "int" { return I256 }
+            if name.starts_with("uint") { return c.t.of(Ty.Uint { bits: std.num.parse_u64(name[4..]) ?? 256 }) }
+            if name.starts_with("int") { return c.t.of(Ty.Int { bits: std.num.parse_u64(name[3..]) ?? 256 }) }
+            c.t.of(Ty.FixB { n: std.num.parse_u64(name[5..]) ?? 32 })
+        }
+        .Path { names } => {
+            let ds = a.find_path(names, contract, file)
+            if ds.len() == 0 { fail Err { msg: "Identifier not found: ${std.text.join(names, ".")}", at: a.tn_at[tn], sure: true } }
+            match ds[0] {
+                .Contract { id } => { if a.contracts[id].kind == "library" { fail Err { msg: "Invalid use of a library name: ${a.contracts[id].name}", at: a.tn_at[tn], sure: true } }; c.t.of(Ty.Contract { id }) }
+                .Struct { id } => c.t.of(Ty.Struct { id, loc })
+                .Enum { id } => c.t.of(Ty.Enum { id })
+                .Udvt { id } => c.t.of(Ty.Udvt { id })
+                _ => fail Err { msg: "${names[names.len() - 1]} is not a type", at: a.tn_at[tn], sure: false }
+            }
+        }
+        .Map { key, value, .. } => { let k = c.tn(a, key, contract, file, LM)?; let v = c.tn(a, value, contract, file, LS)?; c.t.of(Ty.Map { k, v }) }
+        .Arr { elem, len } => {
+            let e = c.tn(a, elem, contract, file, 0)?
+            let n = if len == NONE { DYN } else { c.const_len(a, len, contract, file)? }
+            c.t.of(Ty.Arr { elem: e, len: n, loc })
+        }
+        .Fn { params, rets, vis, mutability } => {
+            let ext = vis == "external"
+            let p = c.var_types(a, params, contract, file)?
+            let r = c.var_types(a, rets, contract, file)?
+            let sig = c.t.sig(Sig { params: p, rets: r, mutability: mutability.clone() })
+            c.t.of(if ext { Ty.Fe { sig } } else { Ty.Fi { sig } })
+        }
+    }
+}
+fn C.const_len(mut c: C, a: Ast, e: u64, contract: u64, file: u64) -> u64 fails { Err } {
+    let (k, f) = (c.contract, c.file)
+    c.contract = contract
+    c.file = file
+    let v = c.e(a, e)?
+    c.contract = k
+    c.file = f
+    match c.ty(v.ty) {
+        .Rat { id } => return c.t.rats[id].num.low_u64()
+        _ => if v.w.len() == 1 { if c.ir.lit_of(v.w[0]) is .Some(x) { return x.low_u64() } }
+    }
+    c.no<u64>("array length that isn't a constant")?
+}
+pub fn loc_of(s: str) -> u64 { if s == "storage" { LS } else if s == "calldata" { LC } else { LM } }
+pub fn C.var_types(mut c: C, a: Ast, vars: Vec<u64>, contract: u64, file: u64) -> Vec<u64> fails { Err } {
+    let out: Vec<u64> = []
+    for v in vars { out.push(c.tn(a, a.vars[v].tn, contract, file, loc_of(a.vars[v].loc))?) }
+    out
+}
+/// The member types of a struct, without a location.
+pub fn C.members(mut c: C, a: Ast, id: u64) -> Vec<u64> fails { Err } {
+    if c.fields.lookup(id) is .Some(v) { return v }
+    let s = a.structs[id]
+    let out: Vec<u64> = []
+    for v in s.fields { out.push(c.tn(a, a.vars[v].tn, s.contract, s.file, 0)?) }
+    c.fields.insert(id, out.clone())
+    out
+}
+
+// ── sizes ────────────────────────────────────────────────────────────────────
+
+pub fn C.under(mut c: C, a: Ast, t: u64) -> u64 fails { Err } {
+    if c.ty(t) is .Udvt { id } { let u = a.udvts[id]; return c.tn(a, u.tn, u.contract, u.file, LM)? }
+    t
+}
+/// Bytes a value type takes in storage.
+pub fn C.bytes(mut c: C, a: Ast, t0: u64) -> u64 fails { Err } {
+    let t = c.under(a, t0)?
+    match c.ty(t) {
+        .Uint { bits } | .Int { bits } => bits / 8
+        .Bool | .Enum { .. } => 1
+        .Addr | .Pay | .Contract { .. } => 20
+        .FixB { n } => n
+        .Fe { .. } => 24
+        .Fi { .. } => 8
+        _ => 32
+    }
+}
+pub fn C.slot_count(mut c: C, a: Ast, t: u64) -> u64 fails { Err } {
+    match c.ty(t) {
+        .Arr { elem, len, .. } => {
+            if len == DYN { return 1 }
+            if len > 0xffff_ffff { return c.no<u64>("huge array")? }
+            if c.t.is_value(elem) { let per = 32 / c.bytes(a, elem)?; return std.num.max((len + per - 1) / per, 1) }
+            std.num.max(len * c.slot_count(a, elem)?, 1)
+        }
+        .Struct { id, .. } => { let p = c.struct_places(a, id)?; let last = p[p.len() - 1]; last.0 + last.2 }
+        _ => 1
+    }
+}
+/// (slot, byte offset, slots) of each of these types, packed as solc packs state variables.
+pub fn C.pack(mut c: C, a: Ast, types: Vec<u64>, start: u64) -> Vec<(u64, u64, u64)> fails { Err } {
+    let out: Vec<(u64, u64, u64)> = []
+    let slot = start
+    let off: u64 = 0
+    for t in types {
+        if c.t.is_value(t) {
+            let n = c.bytes(a, t)?
+            if off + n > 32 { slot += 1; off = 0 }
+            out.push((slot, off, 1))
+            off += n
+        } else {
+            if off > 0 { slot += 1; off = 0 }
+            let n = c.slot_count(a, t)?
+            out.push((slot, 0, n))
+            slot += n
+        }
+    }
+    out
+}
+pub fn C.struct_places(mut c: C, a: Ast, id: u64) -> Vec<(u64, u64, u64)> fails { Err } {
+    if c.places.lookup(id) is .Some(v) { return v }
+    let m = c.members(a, id)?
+    let p = c.pack(a, m, 0)?
+    c.places.insert(id, p.clone())
+    p
+}
+pub fn C.dynamic(mut c: C, a: Ast, t: u64) -> bool fails { Err } {
+    match c.ty(t) {
+        .Bytes { .. } | .Str { .. } => true
+        .Arr { elem, len, .. } => len == DYN || c.dynamic(a, elem)?
+        .Struct { id, .. } => { let m = c.members(a, id)?; for x in m { if c.dynamic(a, x)? { return true } }; false }
+        _ => false
+    }
+}
+/// ABI size of a static type; 32 (an offset) for a dynamic one.
+pub fn C.head(mut c: C, a: Ast, t: u64) -> u64 fails { Err } { if c.dynamic(a, t)? { 32 } else { c.body(a, t)? } }
+/// ABI size of the head of the type's own encoding.
+pub fn C.body(mut c: C, a: Ast, t: u64) -> u64 fails { Err } {
+    match c.ty(t) {
+        .Arr { elem, len, .. } => if len == DYN { 32 } else { len * c.head(a, elem)? }
+        .Struct { id, .. } => { let m = c.members(a, id)?; let n: u64 = 0; for x in m { n += c.head(a, x)? }; n }
+        _ => 32
+    }
+}
+/// The name used in signatures. `inside`: a struct as its tuple.
+pub fn C.canon(mut c: C, a: Ast, t: u64) -> str fails { Err } {
+    match c.ty(t) {
+        .Uint { bits } => "uint$bits"
+        .Int { bits } => "int$bits"
+        .Bool => "bool"
+        .Addr | .Pay | .Contract { .. } => "address"
+        .FixB { n } => "bytes$n"
+        .Bytes { .. } => "bytes"
+        .Str { .. } => "string"
+        .Enum { .. } => "uint8"
+        .Fe { .. } => "function"
+        .Udvt { .. } => { let u = c.under(a, t)?; c.canon(a, u)? }
+        .Arr { elem, len, .. } => { let e = c.canon(a, elem)?; if len == DYN { "$e[]" } else { "$e[$len]" } }
+        .Struct { id, .. } => { let m = c.members(a, id)?; "(${c.canon_list(a, m)?})" }
+        _ => c.no<str>("type in a signature")?
+    }
+}
+pub fn C.canon_list(mut c: C, a: Ast, ts: Vec<u64>) -> str fails { Err } {
+    let out: Vec<str> = []
+    for t in ts { out.push(c.canon(a, t)?) }
+    std.text.join(out, ",")
+}
+/// The types that a library's function takes or gives across its delegatecall: a storage pointer goes as its slot.
+pub fn crossing(c: C, ts: Vec<u64>) -> Vec<u64> { let v: Vec<u64> = []; for t in ts { v.push(if c.t.loc(t) == LS { U256 } else { t }) }; v }
+/// The name a type has in the signatures of a library, where types keep their own. mode 1: in storage, 2: inside a mapping.
+pub fn C.lib_name(mut c: C, a: Ast, t: u64, mode: u64) -> str fails { Err } {
+    match c.ty(t) {
+        .Contract { id } => a.contracts[id].name.clone()
+        .Enum { id } => scoped(a, a.enums[id].contract, a.enums[id].name)
+        .Struct { id, .. } => scoped(a, a.structs[id].contract, a.structs[id].name)
+        // solc 0.8.38 crashes on the second of these
+        .Udvt { id } => if mode == 2 { scoped(a, a.udvts[id].contract, a.udvts[id].name) } else if mode == 1 { c.no<str>("an array of a user-defined type in a library's signature")? } else { let u = c.under(a, t)?; c.canon(a, u)? }
+        .Arr { elem, len, .. } => { let e = c.lib_name(a, elem, mode)?; if len == DYN { "$e[]" } else { "$e[$len]" } }
+        .Map { k, v } => { let x = c.lib_name(a, k, 2)?; let y = c.lib_name(a, v, 2)?; "mapping($x => $y)" }
+        _ => c.canon(a, t)?
+    }
+}
+fn scoped(a: Ast, contract: u64, name: str) -> str { if contract == NONE { name.clone() } else { "${a.contracts[contract].name}.$name" } }
+/// The name solc gives in `internalType` and error texts.
+pub fn C.inner(mut c: C, a: Ast, t: u64) -> str fails { Err } {
+    match c.ty(t) {
+        .Pay => "address payable"
+        .Contract { id } => "contract ${a.contracts[id].name}"
+        .Enum { id } => "enum ${scoped(a, a.enums[id].contract, a.enums[id].name)}"
+        .Struct { id, .. } => "struct ${scoped(a, a.structs[id].contract, a.structs[id].name)}"
+        .Udvt { id } => scoped(a, a.udvts[id].contract, a.udvts[id].name)
+        .Arr { elem, len, .. } => { let e = c.inner(a, elem)?; if len == DYN { "$e[]" } else { "$e[$len]" } }
+        .Fe { sig } => {
+            let s = c.t.sigs[sig].clone()
+            let p: Vec<str> = []
+            for x in s.params { p.push(c.inner(a, x)?) }
+            let r: Vec<str> = []
+            for x in s.rets { r.push(c.inner(a, x)?) }
+            let m = if s.mutability == "nonpayable" { "" } else { " ${s.mutability}" }
+            "function (${std.text.join(p, ",")})$m external${if r.len() > 0 { " returns (${std.text.join(r, ",")})" } else { "" }}"
+        }
+        _ => c.canon(a, t)?
+    }
+}
+pub fn hash4(s: str) -> uint.U256 { let h = std.crypto.keccak256(std.bytes.of_str(s)); uint.U256.from_be_bytes(h).wrapping_shr(224) }
+pub fn hash32(b: [u8]) -> uint.U256 { uint.U256.from_be_bytes(std.crypto.keccak256(b)) }

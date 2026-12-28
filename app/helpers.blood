@@ -1,0 +1,525 @@
+namespace bfsc
+
+// Runtime helpers, written in Yul and generated on demand. Names end in type numbers, so each is made once an object.
+// Invariant: a value on the stack is always clean (no bits outside its type).
+
+fn C.need(mut c: C, name: str) -> bool { c.made.insert(name.clone()) }
+fn C.yul(mut c: C, text: str) { c.ir.helper(text) }
+
+/// `x` with the bits outside type `t` removed.
+pub fn C.clean(mut c: C, a: Ast, t0: u64, x: str) -> str fails { Err } {
+    let t = c.under(a, t0)?
+    match c.ty(t) {
+        .Uint { bits } => if bits == 256 { x.clone() } else { "and($x, ${hex(low_mask(bits))})" }
+        .Int { bits } => if bits == 256 { x.clone() } else { "signextend(${bits / 8 - 1}, $x)" }
+        .Bool => "iszero(iszero($x))"
+        .Addr | .Pay | .Contract { .. } => "and($x, ${hex(low_mask(160))})"
+        .FixB { n } => if n == 32 { x.clone() } else { "and($x, ${hex(high_mask(n))})" }
+        .Enum { .. } => "and($x, 0xff)"
+        .Fi { .. } => "and($x, 0xffffffffffffffff)"
+        _ => c.no<str>("clean")?
+    }
+}
+/// The condition under which a word from outside is not a valid `t`; "" if every word is.
+fn C.invalid(mut c: C, a: Ast, t0: u64, x: str) -> str fails { Err } {
+    let t = c.under(a, t0)?
+    if c.ty(t) is .Enum { id } { return "iszero(lt($x, ${a.enums[id].items.len()}))" }
+    let k = c.clean(a, t, x)?
+    if k == x { "" } else { "iszero(eq($x, $k))" }
+}
+/// A field's raw storage bits as a value, and back.
+fn C.from_raw(mut c: C, a: Ast, t0: u64, x: str) -> str fails { Err } {
+    let t = c.under(a, t0)?
+    if c.ty(t) is .FixB { n } { if n < 32 { return "shl(${256 - 8 * n}, $x)" } }
+    // the bits above belong to the next field
+    if c.ty(t) is .Bool { return "and($x, 0xff)" }
+    c.clean(a, t, x)?
+}
+fn C.to_raw(mut c: C, a: Ast, t0: u64, x: str) -> str fails { Err } {
+    let t = c.under(a, t0)?
+    match c.ty(t) {
+        .FixB { n } => if n < 32 { "shr(${256 - 8 * n}, $x)" } else { x.clone() }
+        .Int { bits } => if bits < 256 { "and($x, ${hex(low_mask(bits))})" } else { x.clone() }
+        _ => x.clone()
+    }
+}
+fn args(prefix: str, n: u64) -> str { let v: Vec<str> = []; for i in 0..n { v.push("$prefix$i") }; std.text.join(v, ", ") }
+
+pub fn C.basics(mut c: C) {
+    if !c.need("basics") { return }
+    c.yul("function alloc(n) -> p { p := mload(64) let e := add(p, and(add(n, 31), not(31))) panic_if(or(gt(e, 0xffffffffffffffff), lt(e, p)), 0x41) mstore(64, e) }
+function round32(n) -> r { r := and(add(n, 31), not(31)) }
+function hash1(x) -> r { mstore(0, x) r := keccak256(0, 32) }
+function mapv(slot, key) -> r { mstore(0, key) mstore(32, slot) r := keccak256(0, 64) }
+function mapm(slot, p) -> r { let n := mload(p) let q := mload(64) mcopy(q, add(p, 32), n) mstore(add(q, n), slot) r := keccak256(q, add(n, 32)) }
+function mapc(slot, o, n) -> r { let q := mload(64) calldatacopy(q, o, n) mstore(add(q, n), slot) r := keccak256(q, add(n, 32)) }
+function hashm(p) -> r { r := keccak256(add(p, 32), mload(p)) }
+function hashc(o, n) -> r { let q := mload(64) calldatacopy(q, o, n) r := keccak256(q, n) }
+function sblen(raw) -> n { n := shr(1, raw) let long := and(raw, 1) if iszero(long) { n := and(n, 0x7f) } panic_if(eq(long, lt(n, 32)), 0x22) }
+function rev_bubble() { let p := mload(64) returndatacopy(p, 0, returndatasize()) revert(p, returndatasize()) }
+function retdata() -> p { p := 0x60 if returndatasize() { p := alloc(add(returndatasize(), 32)) mstore(p, returndatasize()) returndatacopy(add(p, 32), 0, returndatasize()) } }
+function sbclr(slot, n) { let raw := sload(slot) let old := sblen(raw) if gt(old, 31) { let d := hash1(slot) let i := 0 if gt(n, 31) { i := div(add(n, 31), 32) } let e := div(add(old, 31), 32) for { } lt(i, e) { i := add(i, 1) } { sstore(add(d, i), 0) } } }
+function sbpush(slot, b) { let raw := sload(slot) let n := sblen(raw)
+  switch lt(n, 31) case 1 { sstore(slot, add(or(raw, shr(mul(8, n), b)), 2)) }
+  default { let d := hash1(slot) switch n case 31 { sstore(d, or(and(raw, not(0xff)), shr(248, b))) sstore(slot, 65) } default { let s := add(d, div(n, 32)) sstore(s, or(sload(s), shr(mul(8, mod(n, 32)), b))) sstore(slot, add(raw, 2)) } } }
+function sbpop(slot) { let raw := sload(slot) let n := sblen(raw) panic_if(iszero(n), 0x31) let top := shl(248, 0xff)
+  switch lt(n, 32) case 1 { sstore(slot, sub(and(raw, not(shr(mul(8, sub(n, 1)), top))), 2)) }
+  default { let d := hash1(slot) switch n case 32 { let v := sload(d) sstore(d, 0) sstore(slot, or(and(v, not(0xff)), 62)) } default { let s := add(d, div(sub(n, 1), 32)) sstore(s, and(sload(s), not(shr(mul(8, mod(sub(n, 1), 32)), top)))) sstore(slot, sub(raw, 2)) } } }
+function sbrd(slot, i) -> r { let raw := sload(slot) panic_if(iszero(lt(i, sblen(raw))), 0x32) if and(raw, 1) { raw := sload(add(hash1(slot), div(i, 32))) } r := and(shl(mul(8, mod(i, 32)), raw), shl(248, 0xff)) }
+function sbwr(slot, i, b) { let raw := sload(slot) panic_if(iszero(lt(i, sblen(raw))), 0x32) if and(raw, 1) { slot := add(hash1(slot), div(i, 32)) raw := sload(slot) } let s := mul(8, mod(i, 32)) sstore(slot, or(and(raw, not(shr(s, shl(248, 0xff)))), shr(s, b))) }
+function slicec(o, n, from, to) -> p, m { revert_if(gt(from, to)) revert_if(gt(to, n)) p := add(o, from) m := sub(to, from) }
+function expu(b, e, max) -> r { r := 1 if e { switch b case 0 { r := 0 } case 1 { } default { for { } gt(e, 1) { } { panic_if(gt(b, div(max, b)), 0x11) if and(e, 1) { r := mul(r, b) } b := mul(b, b) e := shr(1, e) } panic_if(gt(r, div(max, b)), 0x11) r := mul(r, b) } } }
+function rev_fn() { panic_if(1, 0x51) }")
+}
+
+/// Loads element or member words of type `t` (located) from position `p`; `base` is what calldata offsets count from.
+fn C.load(mut c: C, a: Ast, t: u64, base: str, p: str) -> str fails { Err } {
+    let loc = c.t.loc(t)
+    if c.ty(t) is .Fe { .. } { return c.no<str>("external function pointers in arrays or structs")? }
+    if loc == LC {
+        if !c.dynamic(a, t)? { return p.clone() }
+        let name = "cdr$t"
+        if c.need(name) {
+            let two = c.t.words(t) == 2
+            let min = c.body(a, t)?
+            let tail = if two {
+                let stride: u64 = match c.ty(t) { .Arr { elem, .. } => c.head(a, elem)?, _ => 1 }
+                "n := calldataload(o) o := add(o, 32) revert_if(gt(n, 0xffffffffffffffff)) revert_if(sgt(o, sub(calldatasize(), mul(n, $stride))))"
+            } else { "" }
+            c.yul("function $name(base, p) -> o${if two { ", n" } else { "" }} { let r := calldataload(p) revert_if(iszero(slt(r, sub(sub(calldatasize(), base), ${min - 1})))) o := add(base, r) $tail }")
+        }
+        return "$name($base, $p)"
+    }
+    c.tidy(a, t, "mload($p)")?
+}
+/// `x`, a word of type `t` from memory, without what assembly may have left in its unused bits.
+pub fn C.tidy(mut c: C, a: Ast, t: u64, x: str) -> str fails { Err } {
+    if c.ty(t) is .Enum { id } {
+        let n = a.enums[id].items.len()
+        if c.need("enm$n") { c.basics(); c.yul("function enm$n(x) -> r { panic_if(iszero(lt(x, $n)), 0x21) r := x }") }
+        return "enm$n($x)"
+    }
+    if c.t.is_value(t) { c.clean(a, t, x)? } else { x.clone() }
+}
+/// Same for a value type that sits in calldata: checked.
+fn C.load_cd(mut c: C, a: Ast, t: u64, p: str) -> str fails { Err } {
+    let name = "cdv$t"
+    if c.need(name) {
+        let bad = c.invalid(a, t, "v")?
+        c.yul("function $name(p) -> v { v := calldataload(p) ${if bad == "" { "" } else { "revert_if($bad)" }} }")
+    }
+    "$name($p)"
+}
+fn C.word_at(mut c: C, a: Ast, t: u64, loc: u64, base: str, p: str) -> str fails { Err } {
+    if loc == LC && c.t.is_value(t) { c.load_cd(a, t, p)? } else { c.load(a, t, base, p)? }
+}
+/// Reads a packed value from storage.
+fn C.sread(mut c: C, a: Ast, t: u64) -> str fails { Err } {
+    let name = "srd$t"
+    if c.need(name) { let x = c.from_raw(a, t, "shr(mul(8, off), sload(slot))")?; c.yul("function $name(slot, off) -> v { v := $x }") }
+    name
+}
+fn C.swrite(mut c: C, a: Ast, t: u64) -> str fails { Err } {
+    let name = "swr$t"
+    if c.need(name) {
+        let m = hex(low_mask(8 * c.bytes(a, t)?))
+        let raw = c.to_raw(a, t, "v")?
+        c.yul("function $name(slot, off, v) { let s := mul(8, off) sstore(slot, or(and(sload(slot), not(shl(s, $m))), shl(s, $raw))) }")
+    }
+    name
+}
+
+// ── encoding ─────────────────────────────────────────────────────────────────
+
+/// `enc(words.., pos) -> end`: writes the ABI encoding at `pos`.
+pub fn C.enc(mut c: C, a: Ast, t: u64) -> str fails { Err } {
+    let name = "enc$t"
+    if !c.need(name) { return name }
+    c.basics()
+    let loc = c.t.loc(t)
+    match c.ty(t) {
+        .Bytes { .. } | .Str { .. } => {
+            if loc == LC { c.yul("function $name(o, n, pos) -> end { mstore(pos, n) pos := add(pos, 32) calldatacopy(pos, o, n) mstore(add(pos, n), 0) end := add(pos, round32(n)) }") }
+            else if loc == LM { c.yul("function $name(v, pos) -> end { let n := mload(v) mstore(pos, n) pos := add(pos, 32) mcopy(pos, add(v, 32), n) mstore(add(pos, n), 0) end := add(pos, round32(n)) }") }
+            else { c.yul("function $name(slot, pos) -> end { let raw := sload(slot) let n := sblen(raw) mstore(pos, n) pos := add(pos, 32) end := add(pos, round32(n)) switch and(raw, 1) case 0 { mstore(pos, and(raw, not(0xff))) } default { let d := hash1(slot) for { } lt(pos, end) { pos := add(pos, 32) } { mstore(pos, sload(d)) d := add(d, 1) } } }") }
+        }
+        .Arr { elem, len, .. } => {
+            let e = c.t.at(elem, loc)
+            let f = c.enc(a, e)?
+            let dy = c.dynamic(a, elem)?
+            let two = c.t.words(t) == 2
+            let words = args("e", c.t.words(e))
+            let (get, step) = if loc == LS {
+                if c.t.is_value(elem) { let n = c.bytes(a, elem)?; let r = c.sread(a, elem)?; ("$r(add(s, div(i, ${32 / n})), mul(mod(i, ${32 / n}), $n))", "") } else { let n = c.slot_count(a, elem)?; ("add(s, mul(i, $n))", "") }
+            } else { let n: u64 = if loc == LC { c.head(a, elem)? } else { 32 }; (c.word_at(a, e, loc, "s", "p")?, "p := add(p, $n)") }
+            let init = if len != DYN { "let n := $len let s := v" } else if two { "let s := v" } else if loc == LM { "let n := mload(v) let s := add(v, 32)" } else { "let n := sload(v) let s := hash1(v)" }
+            let put = if len == DYN { "mstore(pos, n) pos := add(pos, 32)" } else { "" }
+            let loop_ = if dy { "end := add(pos, mul(n, 32)) let q := pos for { let i := 0 } lt(i, n) { i := add(i, 1) } { let $words := $get mstore(q, sub(end, pos)) q := add(q, 32) end := $f($words, end) $step }" }
+                else { "for { let i := 0 } lt(i, n) { i := add(i, 1) } { let $words := $get pos := $f($words, pos) $step } end := pos" }
+            c.yul("function $name(v${if two { ", n" } else { "" }}, pos) -> end { $init $put let p := s $loop_ }")
+        }
+        .Struct { id, .. } => {
+            let ms = c.members(a, id)?
+            let places = c.struct_places(a, id)?
+            let body = "end := add(pos, ${c.body(a, t)?})"
+            let h: u64 = 0
+            let from: u64 = 0
+            for i in 0..ms.len() {
+                let e = c.t.at(ms[i], loc)
+                if c.ty(e) is .Map { .. } { return c.no<str>("encoding a mapping")? }
+                let f = c.enc(a, e)?
+                let words = args("e", c.t.words(e))
+                let get = if loc == LS { if c.t.is_value(e) { let r = c.sread(a, e)?; "$r(add(v, ${places[i].0}), ${places[i].1})" } else { "add(v, ${places[i].0})" } } else { c.word_at(a, e, loc, "v", "add(v, $from)")? }
+                if c.dynamic(a, e)? { body.push(" { let $words := $get mstore(add(pos, $h), sub(end, pos)) end := $f($words, end) }") }
+                else { body.push(" { let $words := $get pop($f($words, add(pos, $h))) }") }
+                h += c.head(a, e)?
+                from += if loc == LC { c.head(a, e)? } else { 32 }
+            }
+            c.yul("function $name(v, pos) -> end { $body }")
+        }
+        .Fe { .. } => c.yul("function $name(x, s, pos) -> end { mstore(pos, or(shl(96, x), shl(64, s))) end := add(pos, 32) }")
+        _ => c.yul("function $name(v, pos) -> end { mstore(pos, v) end := add(pos, 32) }")
+    }
+    name
+}
+fn key(ts: Vec<u64>) -> str { let v: Vec<str> = []; for t in ts { v.push("$t") }; std.text.join(v, "_") }
+/// `ent(words.., pos) -> end` for a list of values.
+pub fn C.enc_all(mut c: C, a: Ast, ts: Vec<u64>) -> str fails { Err } {
+    let name = "ent_${key(ts)}"
+    if !c.need(name) { return name }
+    let head: u64 = 0
+    for t in ts { head += c.head(a, t)? }
+    let params: Vec<str> = []
+    let body = "end := add(pos, $head)"
+    let h: u64 = 0
+    for i in 0..ts.len() {
+        let f = c.enc(a, ts[i])?
+        let words = args("v${i}_", c.t.words(ts[i]))
+        params.push(words.clone())
+        if c.dynamic(a, ts[i])? { body.push(" mstore(add(pos, $h), sub(end, pos)) end := $f($words, end)") }
+        else if c.t.is_value(ts[i]) && c.t.words(ts[i]) == 1 { body.push(" mstore(add(pos, $h), $words)") }
+        else { body.push(" pop($f($words, add(pos, $h)))") }
+        h += c.head(a, ts[i])?
+    }
+    params.push("pos")
+    c.yul("function $name(${std.text.join(params, ", ")}) -> end { $body }")
+    name
+}
+/// Tightly packed. `padded`: elements of arrays (and, for event topics, of structs) take whole words.
+pub fn C.enc_packed(mut c: C, a: Ast, ts: Vec<u64>) -> str fails { Err } {
+    let name = "enp_${key(ts)}"
+    if !c.need(name) { return name }
+    c.basics()
+    let params: Vec<str> = []
+    let body = ""
+    for i in 0..ts.len() {
+        let t = ts[i]
+        let words = args("v${i}_", c.t.words(t))
+        params.push(words.clone())
+        let loc = c.t.loc(t)
+        match c.ty(t) {
+            .Bytes { .. } | .Str { .. } => {
+                if loc == LC { body.push(" calldatacopy(pos, v${i}_0, v${i}_1) pos := add(pos, v${i}_1)") }
+                else if loc == LM { body.push(" { let n := mload(v${i}_0) mcopy(pos, add(v${i}_0, 32), n) pos := add(pos, n) }") }
+                else { let f = c.enc(a, t)?; body.push(" { let q := sub(pos, 32) let keep := mload(q) pop($f(v${i}_0, q)) let n := mload(q) mstore(q, keep) pos := add(pos, n) }") }
+            }
+            .Arr { elem, len, .. } => {
+                if !c.t.is_value(elem) { return c.no<str>("packed encoding of nested arrays")? }
+                // whole words: the plain encoding without its length
+                let f = c.enc(a, t)?
+                if len == DYN { body.push(" { let q := sub(pos, 32) let keep := mload(q) pos := $f($words, q) mstore(q, keep) }") } else { body.push(" pos := $f($words, pos)") }
+            }
+            .Struct { .. } => return c.no<str>("packed encoding of structs")?
+            .Fe { .. } => body.push(" mstore(pos, or(shl(96, v${i}_0), shl(64, v${i}_1))) pos := add(pos, 24)")
+            _ => {
+                let n = c.bytes(a, t)?
+                let u = c.under(a, t)?
+                let v = if c.ty(u) is .FixB { .. } { words.clone() } else if n == 32 { words.clone() } else { "shl(${256 - 8 * n}, $words)" }
+                body.push(" mstore(pos, $v) pos := add(pos, $n)")
+            }
+        }
+    }
+    params.push("pos")
+    c.yul("function $name(${std.text.join(params, ", ")}) -> end { $body end := pos }")
+    name
+}
+
+// ── decoding ─────────────────────────────────────────────────────────────────
+
+/// `dec(p, end) -> words`: the value of type `t` encoded at `p`. `src`: "c" from calldata, "m" from memory.
+fn C.dec(mut c: C, a: Ast, t: u64, src: str) -> str fails { Err } {
+    let name = "dec$src$t"
+    if !c.need(name) { return name }
+    c.basics()
+    let get = if src == "c" { "calldataload" } else { "mload" }
+    let copy = if src == "c" { "calldatacopy" } else { "mcopy" }
+    let loc = c.t.loc(t)
+    match c.ty(t) {
+        .Bytes { .. } | .Str { .. } => {
+            if loc == LC { c.yul("function $name(p, end) -> o, n { revert_if(iszero(slt(add(p, 31), end))) n := calldataload(p) revert_if(gt(n, 0xffffffffffffffff)) o := add(p, 32) revert_if(gt(add(o, n), end)) }") }
+            else { c.yul("function $name(p, end) -> v { revert_if(iszero(slt(add(p, 31), end))) let n := $get(p) panic_if(gt(n, 0xffffffffffffffff), 0x41) v := alloc(add(n, 32)) mstore(v, n) p := add(p, 32) revert_if(gt(add(p, n), end)) $copy(add(v, 32), p, n) mstore(add(add(v, 32), n), 0) }") }
+        }
+        .Arr { elem, len, .. } => {
+            let size = c.head(a, elem)?
+            if loc == LC {
+                if len == DYN { c.yul("function $name(p, end) -> o, n { revert_if(iszero(slt(add(p, 31), end))) n := calldataload(p) revert_if(gt(n, 0xffffffffffffffff)) o := add(p, 32) revert_if(gt(add(o, mul(n, $size)), end)) }") }
+                else { c.yul("function $name(p, end) -> o { o := p revert_if(gt(add(p, ${len * size}), end)) }") }
+            } else {
+                let e = c.t.at(elem, LM)
+                let f = c.dec(a, e, src)?
+                let dy = c.dynamic(a, elem)?
+                let step = if dy { "{ let r := $get(p) revert_if(gt(r, 0xffffffffffffffff)) mstore(q, $f(add(s, r), end)) }" } else { "mstore(q, $f(p, end))" }
+                let (init, count) = if len == DYN { ("revert_if(iszero(slt(add(p, 31), end))) let n := $get(p) panic_if(gt(n, 0xffffffffffffffff), 0x41) v := alloc(add(mul(n, 32), 32)) mstore(v, n) p := add(p, 32) let q := add(v, 32)", "n") } else { ("let n := $len v := alloc(${32 * len}) let q := v", "n") }
+                c.yul("function $name(p, end) -> v { $init let s := p revert_if(gt(add(p, mul($count, $size)), end)) for { let i := 0 } lt(i, n) { i := add(i, 1) } { $step q := add(q, 32) p := add(p, $size) } }")
+            }
+        }
+        .Struct { id, .. } => {
+            let size = c.body(a, t)?
+            if loc == LC { c.yul("function $name(p, end) -> o { revert_if(slt(sub(end, p), $size)) o := p }"); return name }
+            let ms = c.members(a, id)?
+            let body = "revert_if(slt(sub(end, p), $size)) v := alloc(${32 * ms.len()})"
+            let h: u64 = 0
+            for i in 0..ms.len() {
+                let e = c.t.at(ms[i], LM)
+                let f = c.dec(a, e, src)?
+                if c.dynamic(a, e)? { body.push(" { let r := $get(add(p, $h)) revert_if(gt(r, 0xffffffffffffffff)) mstore(add(v, ${32 * i}), $f(add(p, r), end)) }") }
+                else { body.push(" mstore(add(v, ${32 * i}), $f(add(p, $h), end))") }
+                h += c.head(a, e)?
+            }
+            c.yul("function $name(p, end) -> v { $body }")
+        }
+        .Fe { .. } => c.yul("function $name(p, end) -> x, s { let w := $get(p) revert_if(and(w, 0xffffffffffffffff)) x := shr(96, w) s := and(shr(64, w), 0xffffffff) }")
+        .Map { .. } => return c.no<str>("decoding a mapping")?
+        _ => { let bad = c.invalid(a, t, "v")?; c.yul("function $name(p, end) -> v { v := $get(p) ${if bad == "" { "" } else { "revert_if($bad)" }} }") }
+    }
+    name
+}
+/// `det(p, end) -> words..` for a list.
+pub fn C.dec_all(mut c: C, a: Ast, ts: Vec<u64>, src: str) -> str fails { Err } {
+    let name = "det${src}_${key(ts)}"
+    if !c.need(name) { return name }
+    let get = if src == "c" { "calldataload" } else { "mload" }
+    let head: u64 = 0
+    for t in ts { head += c.head(a, t)? }
+    let rets: Vec<str> = []
+    let body = "revert_if(slt(sub(end, p), $head))"
+    let h: u64 = 0
+    for i in 0..ts.len() {
+        let f = c.dec(a, ts[i], src)?
+        let words = args("v${i}_", c.t.words(ts[i]))
+        rets.push(words.clone())
+        if c.dynamic(a, ts[i])? { body.push(" { let r := $get(add(p, $h)) revert_if(gt(r, 0xffffffffffffffff)) $words := $f(add(p, r), end) }") }
+        else { body.push(" $words := $f(add(p, $h), end)") }
+        h += c.head(a, ts[i])?
+    }
+    c.yul("function $name(p, end)${if rets.len() > 0 { " -> ${std.text.join(rets, ", ")}" } else { "" }} { $body }")
+    name
+}
+
+// ── copies ───────────────────────────────────────────────────────────────────
+
+/// `mem(words..) -> p`: a copy in memory of a value in storage or calldata.
+pub fn C.to_mem(mut c: C, a: Ast, t: u64) -> str fails { Err } { c.to_mem_(a, t, false)? }
+/// `strict`: words from calldata are checked. solc does so inside structs and arrays of dynamic things; a plain array it
+/// copies as it is, junk included, and cleans what is read from it.
+fn C.to_mem_(mut c: C, a: Ast, t: u64, strict: bool) -> str fails { Err } {
+    let name = if strict { "memv$t" } else { "mem$t" }
+    if !c.need(name) { return name }
+    c.basics()
+    let loc = c.t.loc(t)
+    match c.ty(t) {
+        .Bytes { .. } | .Str { .. } => {
+            if loc == LC { c.yul("function $name(o, n) -> p { panic_if(gt(n, 0xffffffffffffffff), 0x41) p := alloc(add(n, 32)) mstore(p, n) calldatacopy(add(p, 32), o, n) mstore(add(add(p, 32), n), 0) }") }
+            else { let f = c.enc(a, t)?; c.yul("function $name(slot) -> p { p := mload(64) mstore(64, $f(slot, p)) }") }
+        }
+        .Arr { elem, len, .. } => {
+            let e = c.t.at(elem, loc)
+            let words = args("e", c.t.words(e))
+            let deep = strict || loc == LC && c.dynamic(a, elem)?
+            let conv = if c.t.is_value(elem) { "e0" } else { let f = c.to_mem_(a, e, deep)?; "$f($words)" }
+            let two = c.t.words(t) == 2
+            let get = if loc == LS { if c.t.is_value(elem) { let n = c.bytes(a, elem)?; let r = c.sread(a, elem)?; "$r(add(s, div(i, ${32 / n})), mul(mod(i, ${32 / n}), $n))" } else { "add(s, mul(i, ${c.slot_count(a, elem)?}))" } }
+                else { c.word_at(a, e, LC, "s", "add(s, mul(i, ${c.head(a, elem)?}))")? }
+            let init = if len != DYN { "let n := $len let s := v p := alloc(${32 * len}) let q := p" } else { "${if two { "let s := v" } else { "let n := sload(v) let s := hash1(v)" }} panic_if(gt(n, 0xffffffffffffffff), 0x41) p := alloc(add(mul(n, 32), 32)) mstore(p, n) let q := add(p, 32)" }
+            if loc == LC && !strict && c.t.is_value(elem) { c.yul("function $name(v${if two { ", n" } else { "" }}) -> p { $init calldatacopy(q, s, mul(n, 32)) }"); return name }
+            c.yul("function $name(v${if two { ", n" } else { "" }}) -> p { $init for { let i := 0 } lt(i, n) { i := add(i, 1) } { let $words := $get mstore(q, $conv) q := add(q, 32) } }")
+        }
+        .Struct { id, .. } => {
+            let ms = c.members(a, id)?
+            let places = c.struct_places(a, id)?
+            let body = "p := alloc(${32 * ms.len()})"
+            let from: u64 = 0
+            for i in 0..ms.len() {
+                let e = c.t.at(ms[i], loc)
+                if c.ty(e) is .Map { .. } { return c.no<str>("copying a struct with a mapping")? }
+                let words = args("e", c.t.words(e))
+                let get = if loc == LS { if c.t.is_value(e) { let r = c.sread(a, e)?; "$r(add(v, ${places[i].0}), ${places[i].1})" } else { "add(v, ${places[i].0})" } } else { c.word_at(a, e, LC, "v", "add(v, $from)")? }
+                let conv = if c.t.is_value(e) { "e0" } else { let f = c.to_mem_(a, e, true)?; "$f($words)" }
+                body.push(" { let $words := $get mstore(add(p, ${32 * i}), $conv) }")
+                from += c.head(a, e)?
+            }
+            c.yul("function $name(v) -> p { $body }")
+        }
+        _ => return c.no<str>("copy to memory")?
+    }
+    name
+}
+/// `sto(slot, words..)`: overwrites the storage value at `slot` with one from memory or calldata.
+pub fn C.to_storage(mut c: C, a: Ast, t: u64) -> str fails { Err } {
+    let name = "sto$t"
+    if !c.need(name) { return name }
+    c.basics()
+    let loc = c.t.loc(t)
+    if loc == LS { let m = c.to_mem(a, t)?; let mt = c.t.at(t, LM); let f = c.to_storage(a, mt)?; c.yul("function $name(slot, v) { if iszero(eq(slot, v)) { $f(slot, $m(v)) } }"); return name }
+    match c.ty(t) {
+        .Bytes { .. } | .Str { .. } => {
+            let (params, init, get) = if loc == LC { ("o, n", "let s := o", "calldataload") } else { ("v", "let n := mload(v) let s := add(v, 32)", "mload") }
+            c.yul("function $name(slot, $params) { $init panic_if(gt(n, 0xffffffffffffffff), 0x41) sbclr(slot, n)
+  switch lt(n, 32) case 1 { let w := 0 if n { w := and($get(s), not(shr(mul(8, n), not(0)))) } sstore(slot, or(w, shl(1, n))) }
+  default { sstore(slot, add(shl(1, n), 1)) let d := hash1(slot) let e := add(s, and(n, not(31))) for { } lt(s, e) { s := add(s, 32) } { sstore(d, $get(s)) d := add(d, 1) } let r := and(n, 31) if r { sstore(d, and($get(s), not(shr(mul(8, r), not(0))))) } } }")
+        }
+        .Arr { elem, len, .. } => {
+            let two = c.t.words(t) == 2
+            let e = c.t.at(elem, loc)
+            let words = args("e", c.t.words(e))
+            let step: u64 = if loc == LC { c.head(a, elem)? } else { 32 }
+            let get = c.word_at(a, e, loc, "s", "p")?
+            let init = if len != DYN { "let n := $len let s := v let d := slot" } else {
+                let clr = c.clear_range(a, elem)?
+                "${if two { "let s := v" } else { "let n := mload(v) let s := add(v, 32)" }} panic_if(gt(n, 0xffffffffffffffff), 0x41) let old := sload(slot) sstore(slot, n) let d := hash1(slot) if lt(n, old) { $clr(d, n, old) }"
+            }
+            let body = if c.t.is_value(elem) {
+                let n = c.bytes(a, elem)?
+                let raw = c.to_raw(a, elem, "e0")?
+                "let p := s let w := 0 let k := 0 for { let i := 0 } lt(i, n) { i := add(i, 1) } { let e0 := $get w := or(w, shl(k, $raw)) k := add(k, ${8 * n}) if gt(k, ${256 - 8 * n}) { sstore(d, w) d := add(d, 1) w := 0 k := 0 } p := add(p, $step) } if k { sstore(d, w) }"
+            } else {
+                let f = c.to_storage(a, e)?
+                let n = c.slot_count(a, elem)?
+                "let p := s for { let i := 0 } lt(i, n) { i := add(i, 1) } { let $words := $get $f(d, $words) d := add(d, $n) p := add(p, $step) }"
+            }
+            c.yul("function $name(slot, v${if two { ", n" } else { "" }}) { $init $body }")
+        }
+        .Struct { id, .. } => {
+            let ms = c.members(a, id)?
+            let places = c.struct_places(a, id)?
+            let body = ""
+            let from: u64 = 0
+            for i in 0..ms.len() {
+                let e = c.t.at(ms[i], loc)
+                if c.ty(e) is .Map { .. } { return c.no<str>("copying a struct with a mapping")? }
+                let words = args("e", c.t.words(e))
+                let get = c.word_at(a, e, loc, "v", "add(v, $from)")?
+                if c.t.is_value(e) {
+                    if c.bytes(a, e)? == 32 { body.push(" sstore(add(slot, ${places[i].0}), $get)") }
+                    else { let f = c.swrite(a, e)?; body.push(" $f(add(slot, ${places[i].0}), ${places[i].1}, $get)") }
+                }
+                else { let f = c.to_storage(a, e)?; body.push(" { let $words := $get $f(add(slot, ${places[i].0}), $words) }") }
+                from += if loc == LC { c.head(a, e)? } else { 32 }
+            }
+            c.yul("function $name(slot, v) { $body }")
+        }
+        _ => return c.no<str>("copy to storage")?
+    }
+    name
+}
+/// `clrr(data, from, to)`: clears elements [from, to) of an array.
+fn C.clear_range(mut c: C, a: Ast, elem: u64) -> str fails { Err } {
+    let name = "clrr$elem"
+    if !c.need(name) { return name }
+    if c.t.is_value(elem) {
+        // whole slots only: the caller rewrites a slot that is partly kept
+        let per = 32 / c.bytes(a, elem)?
+        c.yul("function $name(d, from, to) { let i := div(add(from, ${per - 1}), $per) let e := div(add(to, ${per - 1}), $per) for { } lt(i, e) { i := add(i, 1) } { sstore(add(d, i), 0) } }")
+    } else {
+        let f = c.clear(a, c.t.at(elem, LS))?
+        let n = c.slot_count(a, elem)?
+        c.yul("function $name(d, from, to) { for { } lt(from, to) { from := add(from, 1) } { $f(add(d, mul(from, $n))) } }")
+    }
+    name
+}
+/// `clr(slot)`: `delete` for a reference type in storage.
+pub fn C.clear(mut c: C, a: Ast, t: u64) -> str fails { Err } {
+    let name = "clr$t"
+    if !c.need(name) { return name }
+    c.basics()
+    match c.ty(t) {
+        .Bytes { .. } | .Str { .. } => c.yul("function $name(slot) { sbclr(slot, 0) sstore(slot, 0) }")
+        .Arr { elem, len, .. } => { let f = c.clear_range(a, elem)?; if len == DYN { c.yul("function $name(slot) { let n := sload(slot) sstore(slot, 0) $f(hash1(slot), 0, n) }") } else { c.yul("function $name(slot) { $f(slot, 0, $len) }") } }
+        .Struct { id, .. } => {
+            let ms = c.members(a, id)?
+            let places = c.struct_places(a, id)?
+            let body = ""
+            let done: u64 = NONE
+            for i in 0..ms.len() {
+                if c.ty(ms[i]) is .Map { .. } { continue }
+                if c.t.is_value(ms[i]) { if places[i].0 != done { done = places[i].0; body.push(" sstore(add(slot, $done), 0)") } }
+                else { let f = c.clear(a, c.t.at(ms[i], LS))?; body.push(" $f(add(slot, ${places[i].0}))") }
+            }
+            c.yul("function $name(slot) { $body }")
+        }
+        .Map { .. } => c.yul("function $name(slot) { }")
+        _ => return c.no<str>("delete")?
+    }
+    name
+}
+/// `zer() -> p`: the zero value of a memory type.
+pub fn C.zero_mem(mut c: C, a: Ast, t: u64) -> str fails { Err } {
+    let name = "zer$t"
+    if !c.need(name) { return name }
+    c.basics()
+    match c.ty(t) {
+        .Bytes { .. } | .Str { .. } => c.yul("function $name() -> p { p := 0x60 }")
+        .Arr { elem, len, .. } => {
+            if len == DYN { c.yul("function $name() -> p { p := 0x60 }"); return name }
+            if c.t.is_value(elem) { c.yul("function $name() -> p { p := alloc(${32 * len}) calldatacopy(p, calldatasize(), ${32 * len}) }") }
+            else { let f = c.zero_mem(a, c.t.at(elem, LM))?; c.yul("function $name() -> p { p := alloc(${32 * len}) for { let i := 0 } lt(i, $len) { i := add(i, 1) } { mstore(add(p, mul(i, 32)), $f()) } }") }
+        }
+        .Struct { id, .. } => {
+            let ms = c.members(a, id)?
+            let body = "p := alloc(${32 * ms.len()})"
+            for i in 0..ms.len() {
+                let v = if c.t.is_value(ms[i]) { "0" } else { let f = c.zero_mem(a, c.t.at(ms[i], LM))?; "$f()" }
+                body.push(" mstore(add(p, ${32 * i}), $v)")
+            }
+            c.yul("function $name() -> p { $body }")
+        }
+        _ => return c.no<str>("zero value")?
+    }
+    name
+}
+/// `arr(n) -> p`: `new T[](n)`.
+pub fn C.new_array(mut c: C, a: Ast, t: u64) -> str fails { Err } {
+    let name = "arr$t"
+    if !c.need(name) { return name }
+    c.basics()
+    match c.ty(t) {
+        .Arr { elem, .. } if !c.t.is_value(elem) => { let f = c.zero_mem(a, c.t.at(elem, LM))?; c.yul("function $name(n) -> p { panic_if(gt(n, 0xffffffffffffffff), 0x41) p := alloc(add(mul(n, 32), 32)) mstore(p, n) for { let i := 0 } lt(i, n) { i := add(i, 1) } { mstore(add(add(p, 32), mul(i, 32)), $f()) } }") }
+        .Arr { .. } => c.yul("function $name(n) -> p { panic_if(gt(n, 0xffffffffffffffff), 0x41) p := alloc(add(mul(n, 32), 32)) mstore(p, n) calldatacopy(add(p, 32), calldatasize(), mul(n, 32)) }")
+        _ => c.yul("function $name(n) -> p { panic_if(gt(n, 0xffffffffffffffff), 0x41) p := alloc(add(n, 32)) mstore(p, n) calldatacopy(add(p, 32), calldatasize(), round32(n)) }")
+    }
+    name
+}
+/// `lit() -> p`: a string literal in memory.
+pub fn C.lit_mem(mut c: C, id: u64) -> str {
+    let s = c.t.lits[id].clone()
+    let name = "lit_${std.text.to_hex(s.clone())}"
+    if !c.need(name) { return name }
+    c.basics()
+    if s.len() == 0 { c.yul("function $name() -> p { p := 0x60 }"); return name }
+    let body = "p := alloc(${s.len() + 32}) mstore(p, ${s.len()})"
+    body.push(chunks(s, "add(p, 32)"))
+    c.yul("function $name() -> p { $body }")
+    name
+}
+/// Statements that write the bytes at `at`, a word at a time.
+pub fn chunks(s: Vec<u8>, at: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let word: Vec<u8> = s.slice(i, std.num.min(i + 32, s.len()))
+        while word.len() < 32 { word.push(0) }
+        out.push(" mstore(add($at, $i), 0x${std.text.to_hex(word)})")
+        i += 32
+    }
+    out
+}

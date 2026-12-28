@@ -1,0 +1,367 @@
+namespace bfsc
+
+// One contract: its constructor code and its runtime code.
+
+pub fn C.new(a: Ast, d: u64, creation: bool) -> C {
+    C {
+        t: Types.new(), ir: Ir.new(), d, creation, dry: false, contract: d, file: a.contracts[d].file, at: a.contracts[d].at, locals: [], floor: 0, unchecked: false
+        todo: [], asked: Set.new(), made: Set.new(), rets: [], exit: NONE, brk: NONE, cont: NONE, holes: [], now: NONE
+        slots: Map.new(), imms: [], objs: [], fields: Map.new(), places: Map.new(), events: [], errors: [], own: NONE, scope: 0, unset: [], pushed: [], jumps: []
+    }
+}
+pub fn C.layout(mut c: C, a: Ast) fails { Err } {
+    // a library's own address, which its constructor leaves in the code
+    if a.contracts[c.d].kind == "library" { c.imms.push(NONE) }
+    let plain: Vec<u64> = []
+    let tr: Vec<u64> = []
+    let i = a.lins[c.d].len()
+    while i > 0 {
+        i -= 1
+        for v in a.contracts[a.lins[c.d][i]].vars {
+            if a.vars[v].constant { continue }
+            if a.vars[v].immutable { c.imms.push(v) } else if a.vars[v].transient { tr.push(v) } else { plain.push(v) }
+        }
+    }
+    for vars in [plain, tr] {
+        let ts: Vec<u64> = []
+        for v in vars { ts.push(c.tn(a, a.vars[v].tn, a.vars[v].contract, a.vars[v].file, LS)?) }
+        let p = c.pack(a, ts, 0)?
+        for k in 0..vars.len() { c.slots.insert(vars[k], (p[k].0, p[k].1)) }
+    }
+}
+pub struct Entry { sel: uint.U256, sig: str, k: u64 }
+/// Every externally callable function and getter, the most derived of each.
+pub fn C.entries(mut c: C, a: Ast) -> Vec<Entry> fails { Err } {
+    let out: Vec<Entry> = []
+    let seen: Set<str> = Set.new()
+    for b in a.lins[c.d] {
+        let ks: Vec<u64> = []
+        for f in a.contracts[b].fns { let g = a.fns[f]; if g.kind == "function" && (g.vis == "public" || g.vis == "external") { ks.push(f) } }
+        for v in a.contracts[b].vars { if a.vars[v].vis == "public" { ks.push(GETTER + v) } }
+        let mine: Set<str> = Set.new()
+        for k in ks { let sig = c.signature(a, k)?; if !mine.insert(sig.clone()) { return c.wrong<Vec<Entry>>("$sig is defined twice")? }; if seen.insert(sig.clone()) { out.push(Entry { sel: hash4(sig), sig, k }) } }
+    }
+    out.sort_by_key { x => hex(x.sel) }
+    for i in 1..out.len() { if out[i].sel == out[i - 1].sel { return c.wrong<Vec<Entry>>("${out[i].sig} and ${out[i - 1].sig} have the same selector")? } }
+    out
+}
+pub fn special(a: Ast, d: u64, kind: str) -> u64 {
+    for b in a.lins[d] { for f in a.contracts[b].fns { if a.fns[f].kind == kind { return f } } }
+    NONE
+}
+fn C.no_value(mut c: C) { let v = c.ir.op0(0x34); c.ir.st(S.RevertIf { c: v }) }
+fn C.return_words(mut c: C, a: Ast, ts: Vec<u64>, w: Vec<u64>) fails { Err } {
+    if ts.len() == 0 { c.ir.do_op(0x00, []); return }
+    let k = c.ir.n(64)
+    let p0 = c.ir.op1(0x51, k)
+    let p = c.ir.tmp(p0)
+    let f = c.enc_all(a, ts)?
+    let args = w.clone()
+    args.push(p)
+    let e0 = c.ir.call(f, args)
+    let e = c.ir.tmp(e0)
+    let n = c.ir.op2(0x03, e, p)
+    c.ir.do_op(0xf3, vec2(p, n))
+}
+fn C.entry(mut c: C, a: Ast, k: u64, paid: bool) fails { Err } {
+    let (p, r, m) = c.cand_types(a, k)?
+    if !paid && m != "payable" { c.no_value() }
+    // what may change the chain runs by delegatecall only
+    if a.contracts[c.d].kind == "library" && m != "view" && m != "pure" {
+        let me = c.ir.x(X.Imm { id: 0 })
+        let here = c.ir.op0(0x30)
+        let direct = c.ir.op2(0x14, here, me)
+        c.ir.st(S.RevertIf { c: direct })
+    }
+    let w: Vec<u64> = []
+    if p.len() > 0 {
+        let f = c.dec_all(a, crossing(c, p), "c")?
+        let four = c.ir.n(4)
+        let end = c.ir.op0(0x36)
+        let x = c.ir.call(f, vec2(four, end))
+        w = c.lets(c.words_of(p), x)
+    }
+    if k < GETTER {
+        let g = c.ask(a, k)?
+        let x = c.ir.x(X.Call { f: g, args: w })
+        let out = c.lets(c.words_of(r), x)
+        return c.return_words(a, crossing(c, r), out)?
+    }
+    let l = c.global(a, k - GETTER)?
+    for i in 0..p.len() {
+        let .Stor { slot, ty, .. } = l else { return c.no<()>("this getter")? }
+        c.basics()
+        match c.ty(ty) {
+            .Map { k: key_t, v } => {
+                let s = if c.t.is_bytes(key_t) { c.ir.call("mapm", vec2(slot, w[i])) } else { c.ir.call("mapv", vec2(slot, w[i])) }
+                let t = c.t.at(v, LS)
+                let z = c.ir.n(0)
+                l = Lv.Stor { slot: s, off: z, ty: t, tr: false }
+            }
+            .Arr { len, .. } => {
+                let s = c.ir.tmp(slot)
+                let n = if len == DYN { c.ir.op1(0x54, s) } else { c.ir.n(len) }
+                let ok = c.ir.op2(0x10, w[i], n)
+                let bad = c.ir.not(ok)
+                c.ir.st(S.RevertIf { c: bad })
+                l = c.elem_place(a, ty, s, w[i], false)?
+            }
+            _ => return c.no<()>("this getter")?
+        }
+    }
+    let v = c.read(a, l)?
+    if c.ty(v.ty) is .Struct { id, .. } {
+        let ms = c.members(a, id)?
+        let pl = c.struct_places(a, id)?
+        let ts: Vec<u64> = []
+        let out: Vec<u64> = []
+        let s = c.ir.tmp(v.w[0])
+        for i in 0..ms.len() {
+            if c.ty(ms[i]) is .Map { .. } | .Arr { .. } { continue }
+            let q = c.ir.n(pl[i].0)
+            let at = c.ir.op2(0x01, s, q)
+            let off = c.ir.n(pl[i].1)
+            let t = c.t.at(ms[i], LS)
+            let x = c.read(a, Lv.Stor { slot: at, off, ty: t, tr: false })?
+            ts.push(t)
+            out.append_copy(x.w)
+        }
+        return c.return_words(a, ts, out)?
+    }
+    let words = v.w.clone()
+    c.return_words(a, vec1(v.ty), words)?
+}
+fn C.pick_entry(mut c: C, a: Ast, es: Vec<Entry>, lo: u64, hi: u64, sel: u64, paid: bool) fails { Err } {
+    if hi - lo > 4 {
+        let mid = (lo + hi) / 2
+        let x = c.ir.lit(es[mid].sel)
+        let q = c.ir.op2(0x10, sel, x)
+        let was = c.ir.open()
+        c.pick_entry(a, es, lo, mid, sel, paid)?
+        let p = c.ir.close(was)
+        let was2 = c.ir.open()
+        c.pick_entry(a, es, mid, hi, sel, paid)?
+        let r = c.ir.close(was2)
+        c.ir.st(S.If { c: q, a: p, b: r })
+        return
+    }
+    for i in lo..hi {
+        let x = c.ir.lit(es[i].sel)
+        let q = c.ir.op2(0x14, sel, x)
+        let was = c.ir.open()
+        c.entry(a, es[i].k, paid)?
+        let b = c.ir.close(was)
+        c.ir.st(S.If { c: q, a: b, b: NONE })
+    }
+}
+fn C.start(mut c: C) { let k = c.ir.n(64); let h = c.ir.x(X.Heap); c.ir.do_op(0x52, vec2(k, h)) }
+fn C.runtime(mut c: C, a: Ast) fails { Err } {
+    c.start()
+    let es = c.entries(a)?
+    let library = a.contracts[c.d].kind == "library"
+    let rec = special(a, c.d, "receive")
+    let fall = special(a, c.d, "fallback")
+    // one check for all when nothing takes ether
+    let any = rec != NONE
+    if fall != NONE { if a.fns[fall].mutability == "payable" { any = true } }
+    for e in es { if e.k < GETTER { if a.fns[e.k].mutability == "payable" { any = true } } }
+    if !any && !library { c.no_value() }
+    if es.len() > 0 {
+        let n = c.ir.op0(0x36)
+        let three = c.ir.n(3)
+        let q = c.ir.op2(0x11, n, three)
+        let was = c.ir.open()
+        let z = c.ir.n(0)
+        let d = c.ir.op1(0x35, z)
+        let s0 = c.shift(0x1c, 224, d)
+        let sel = c.ir.tmp(s0)
+        c.pick_entry(a, es, 0, es.len(), sel, !any)?
+        let b = c.ir.close(was)
+        c.ir.st(S.If { c: q, a: b, b: NONE })
+    }
+    if rec != NONE {
+        let n = c.ir.op0(0x36)
+        let q = c.ir.not(n)
+        let was = c.ir.open()
+        let g = c.ask(a, rec)?
+        let x = c.ir.x(X.Call { f: g, args: [] })
+        c.ir.st(S.Do { x })
+        c.ir.do_op(0x00, [])
+        let b = c.ir.close(was)
+        c.ir.st(S.If { c: q, a: b, b: NONE })
+    }
+    if fall == NONE { let one = c.ir.n(1); c.ir.st(S.RevertIf { c: one }); return }
+    if any && a.fns[fall].mutability != "payable" { c.no_value() }
+    let (p, r) = c.fn_types(a, fall)?
+    let w: Vec<u64> = []
+    if p.len() > 0 {
+        let z = c.ir.n(0)
+        let n = c.ir.op0(0x36)
+        let v = c.conv(a, Val { ty: CBYTES, w: vec2(z, n) }, p[0], false)?
+        w = v.w.clone()
+    }
+    let g = c.ask(a, fall)?
+    let x = c.ir.x(X.Call { f: g, args: w })
+    let out = c.lets(c.words_of(r), x)
+    if r.len() > 0 {
+        let k = c.ir.n(32)
+        let from = c.ir.op2(0x01, out[0], k)
+        let n = c.ir.op1(0x51, out[0])
+        c.ir.do_op(0xf3, vec2(from, n))
+        return
+    }
+    c.ir.do_op(0x00, [])
+}
+/// Gives a state variable of contract `d` its first value.
+fn C.init(mut c: C, a: Ast, d: u64, v: u64) fails { Err } {
+    let k = a.vars[v]
+    c.contract = d
+    c.file = k.file
+    c.locals = []
+    c.creation = true
+    if k.constant { c.own = CONST; let _ = c.global(a, v)?; c.own = NONE; return }
+    let x = c.e(a, k.init)?
+    let l = c.global(a, v)?
+    let y = if c.t.is_value(x.ty) || c.t.loc(x.ty) != 0 { x } else { c.conv(a, x, c.t.at(c.lv_type(l), LM), false)? }
+    c.write(a, l, y)?
+}
+/// The arguments each base's constructor gets, worked out from the most derived contract down.
+fn C.constructor(mut c: C, a: Ast, runtime: Object) fails { Err } {
+    c.start()
+    c.basics()
+    let own = ctor_of(a, c.d)
+    let payable = false
+    if own != NONE { payable = a.fns[own].mutability == "payable" }
+    if !payable { c.no_value() }
+    let lin = a.lins[c.d].clone()
+    let bound: Map<u64, Vec<Local>> = Map.new()
+    if own != NONE {
+        let (p, _r) = c.fn_types(a, own)?
+        if p.len() > 0 {
+            if c.need("ctorargs") { c.yul("function ctorargs(from) -> p, end { let n := sub(codesize(), from) p := alloc(n) codecopy(p, from, n) end := add(p, n) }") }
+            let size = c.ir.x(X.SelfSize)
+            let got = c.lets(2, c.ir.call("ctorargs", vec1(size)))
+            let f = c.dec_all(a, p, "m")?
+            let w = c.lets(c.words_of(p), c.ir.call(f, got))
+            let at: u64 = 0
+            for i in 0..p.len() { let n = c.t.words(p[i]); c.declare(a.vars[a.fns[own].params[i]].name, Val { ty: p[i], w: w.slice(at, at + n) }); at += n }
+        }
+        bound.insert(c.d, c.locals.clone())
+    }
+    // state variables, base first
+    let i = lin.len()
+    while i > 0 {
+        i -= 1
+        for v in a.contracts[lin[i]].vars {
+            let k = a.vars[v]
+            if k.constant || k.init == NONE { continue }
+            c.init(a, lin[i], v)?
+        }
+    }
+    for b in lin {
+        let k = ctor_of(a, b)
+        c.contract = b
+        c.file = a.contracts[b].file
+        c.locals = bound.lookup(b) ?? []
+        if c.dry && k != NONE && c.locals.len() == 0 {
+            for v in a.fns[k].params { let t = c.tn(a, a.vars[v].tn, b, c.file, loc_of(a.vars[v].loc))?; let z = c.zero(a, t)?; c.declare(a.vars[v].name, z) }
+            bound.insert(b, c.locals.clone())
+        }
+        let calls: Vec<Invoke> = []
+        for x in a.contracts[b].bases { if x.called { calls.push(x.clone()) } }
+        if k != NONE { for x in a.fns[k].invokes { calls.push(x.clone()) } }
+        for x in calls {
+            let ds = a.find_path(x.path, b, c.file)
+            if ds.len() == 0 { return c.wrong<()>("unknown base")? }
+            let .Contract { id } = ds[0] else { continue }
+            let kb = ctor_of(a, id)
+            if kb == NONE { continue }
+            let (p, _r) = c.fn_types(a, kb)?
+            c.at = x.at
+            let vals = c.many(a, x.args)?
+            if vals.len() != p.len() { return c.wrong<()>("wrong number of arguments for the constructor of ${a.contracts[id].name}")? }
+            let n = c.locals.len()
+            for j in 0..p.len() { let v = c.conv(a, vals[j], p[j], false)?; c.declare(a.vars[a.fns[kb].params[j]].name, v) }
+            bound.insert(id, c.locals.slice(n, c.locals.len()))
+            c.locals.truncate(n)
+        }
+    }
+    let j = lin.len()
+    while j > 0 {
+        j -= 1
+        let k = ctor_of(a, lin[j])
+        if k == NONE { continue }
+        c.locals = bound.lookup(lin[j]) ?? []
+        if c.locals.len() != a.fns[k].params.len() { return c.wrong<()>("no arguments for the constructor of ${a.contracts[lin[j]].name}: it should be abstract")? }
+        c.rets = []
+        c.own = k
+        c.wrapped(a, k, 0, 0)?
+        c.own = NONE
+    }
+    let obj = c.object(c.d, false)
+    let q = c.ir.n(64)
+    let p0 = c.ir.op1(0x51, q)
+    let p = c.ir.tmp(p0)
+    let from = c.ir.x(X.Offset { obj })
+    let n = c.ir.x(X.Size { obj })
+    c.ir.do_op(0x39, vec3(p, from, n))
+    if a.contracts[c.d].kind == "library" && runtime.imms.len() > 0 { let k = c.ir.n(0x80); let me = c.ir.op0(0x30); c.ir.do_op(0x52, vec2(k, me)) }
+    for m in runtime.imms {
+        let o = c.ir.n(m.1)
+        let to = c.ir.op2(0x01, p, o)
+        let s = c.ir.n(0x80 + 32 * m.0)
+        let v = c.ir.op1(0x51, s)
+        c.ir.do_op(0x52, vec2(to, v))
+    }
+    c.ir.do_op(0xf3, vec2(p, n))
+}
+
+pub struct Built { objs: Map<u64, Object>, events: Map<u64, Vec<u64>>, errors: Map<u64, Vec<u64>>, seen: Set<u64> }
+/// Why it can't be deployed by itself: "" if it can.
+pub fn abstract_(a: Ast, d: u64) -> bool { a.contracts[d].kind == "abstract" || a.contracts[d].kind == "interface" }
+
+pub fn build(a: Ast, d: u64, creation: bool, mut b: Built, move stack: Vec<u64>) fails { Err } {
+    let id = 2 * d + (if creation { 1 } else { 0 })
+    if b.objs.lookup(id) is .Some(_) { return }
+    if stack.contains(id) { fail Err { msg: "circular reference to a contract's code", at: a.contracts[d].at, sure: true } }
+    if abstract_(a, d) { fail Err { msg: "${a.contracts[d].name} is abstract", at: a.contracts[d].at, sure: true } }
+    stack.push(id)
+    let c = C.new(a, d, creation)
+    c.layout(a)?
+    let was = c.ir.open()
+    if creation { build(a, d, false, mut b, stack.clone())?; let r = b.objs.lookup(2 * d) ?? Object.none(); c.constructor(a, r)? }
+    else { c.runtime(a)? }
+    let body = c.ir.close(was)
+    let main = c.ir.func("main")
+    c.ir.fns[main].body = body
+    c.ir.fns[main].defined = true
+    c.drain(a)?
+    let data: Vec<Object> = []
+    for o in c.objs.clone() {
+        build(a, o.0, o.1, mut b, stack.clone())?
+        data.push(b.objs.lookup(2 * o.0 + (if o.1 { 1 } else { 0 })) ?? Object.none())
+    }
+    let o = emit(c.ir, main, if creation { c.imms.len() } else { 0 }, data) catch { Err { msg, .. } => fail Err { msg: "${a.contracts[d].name}: $msg", at: a.contracts[d].at, sure: false } }
+    b.objs.insert(id, o)
+    b.note(c)
+}
+fn Built.note(mut b: Built, c: C) {
+    for f in c.asked.items() { let _ = b.seen.insert(f) }
+    let ev = b.events.lookup(c.d) ?? []
+    for e in c.events { if !ev.contains(e) { ev.push(e) } }
+    b.events.insert(c.d, ev)
+    let er = b.errors.lookup(c.d) ?? []
+    for e in c.errors { if !er.contains(e) { er.push(e) } }
+    b.errors.insert(c.d, er)
+}
+/// The errors and events of an abstract contract's code.
+pub fn survey(a: Ast, d: u64, mut b: Built) fails { Err } {
+    for creation in [false, true] {
+        let c = C.new(a, d, creation)
+        c.dry = true
+        c.layout(a)?
+        if creation { c.constructor(a, Object.none())? } else { c.runtime(a)? }
+        c.drain(a)?
+        b.note(c)
+    }
+}

@@ -1,0 +1,333 @@
+namespace bfsc
+
+// Literals and conversions.
+
+pub fn Rat.int(n: uint.U512) -> Rat { Rat { neg: false, num: n, den: uint.U512.ONE, hex: 0 } }
+fn Rat.is_int(r: Rat) -> bool { r.den == uint.U512.ONE }
+fn gcd(a: uint.U512, b: uint.U512) -> uint.U512 { let x = a; let y = b; while !y.is_zero() { let r = x.rem(y) ?? uint.U512.ZERO; x = y; y = r }; x }
+fn Rat.fix(r: Rat) -> Rat {
+    if r.num.is_zero() { return Rat { neg: false, num: r.num, den: uint.U512.ONE, hex: 0 } }
+    let g = gcd(r.num, r.den)
+    Rat { neg: r.neg, num: r.num.div(g) ?? r.num, den: r.den.div(g) ?? r.den, hex: 0 }
+}
+fn big_mul(a: uint.U512, b: uint.U512) -> uint.U512 fails { std.Overflow } { a.checked_mul(b)? }
+fn Rat.add(a: Rat, b: Rat) -> Rat fails { std.Overflow } {
+    let x = big_mul(a.num, b.den)?
+    let y = big_mul(b.num, a.den)?
+    let den = big_mul(a.den, b.den)?
+    if a.neg == b.neg { return Rat { neg: a.neg, num: x.checked_add(y)?, den, hex: 0 }.fix() }
+    if x.ge(y) { return Rat { neg: a.neg, num: x.checked_sub(y)?, den, hex: 0 }.fix() }
+    Rat { neg: b.neg, num: y.checked_sub(x)?, den, hex: 0 }.fix()
+}
+fn Rat.mul(a: Rat, b: Rat) -> Rat fails { std.Overflow } { Rat { neg: a.neg != b.neg, num: big_mul(a.num, b.num)?, den: big_mul(a.den, b.den)?, hex: 0 }.fix() }
+fn Rat.cmp(a: Rat, b: Rat) -> i64 {
+    let d = Rat.add(a, Rat { neg: !b.neg, ..b }) catch { _ => return 0 }
+    if d.num.is_zero() { 0 } else if d.neg { -1 } else { 1 }
+}
+fn pow_rat(a: Rat, n: u64) -> Rat fails { std.Overflow } { let r = Rat.int(uint.U512.ONE); for _i in 0..n { r = Rat.mul(r, a)? }; r }
+fn rat_word(r: Rat) -> uint.U256 { let v = r.num.low_u256(); if r.neg { v.wrapping_neg() } else { v } }
+
+pub fn C.number(mut c: C, text: str, unit: str) -> Val fails { Err } {
+    let s = text.replace("_", "")
+    if s.starts_with("0x") {
+        if s.len() == 41 || s.len() == 43 { return c.wrong<Val>("$text looks like an address but isn't 40 hex digits")? }
+        if s.len() == 42 {
+            // EIP-55: a letter is a capital where the hash of the lower-case text says so
+            let low = s[2..].lower()
+            let h = std.text.to_hex(std.crypto.keccak256(std.bytes.of_str(low)).to_vec())
+            for i in 0..40u64 { let x = low.byte(i); if s.byte(i + 2) != (if x >= 'a' && h.byte(i) >= '8' { x - 32 } else { x }) { return c.wrong<Val>("$text looks like an address but has an invalid checksum")? } }
+        }
+        let v = uint.U512.parse_radix(s[2..], 16) catch { _ => return c.no<Val>("number $text")? }
+        if s.len() == 42 { let x = c.ir.lit(v.low_u256()); return Val { ty: ADDR, w: vec1(x) } }
+        let t = c.t.rat(Rat { neg: false, num: v, den: uint.U512.ONE, hex: s.len() - 2 })
+        return Val { ty: t, w: [] }
+    }
+    let mant = s.clone()
+    let exp: u64 = 0
+    let down = false
+    let k = s.find("e") ?? (s.find("E") ?? NONE)
+    if k != NONE {
+        mant = s[..k].clone()
+        let rest: str = s[k + 1..].clone()
+        if rest.starts_with("-") { down = true; rest = rest[1..].clone() }
+        exp = std.num.parse_u64(rest) catch { _ => return c.no<Val>("number $text")? }
+    }
+    let frac: u64 = 0
+    let dot = mant.find(".") ?? NONE
+    if dot != NONE { frac = mant.len() - dot - 1; mant = "${mant[..dot]}${mant[dot + 1..]}" }
+    let ten = Rat.int(uint.U512.from_u64(10))
+    let scale: u64 = if unit == "gwei" { 1_000_000_000 } else if unit == "ether" { 1_000_000_000_000_000_000 } else if unit == "minutes" { 60 } else if unit == "hours" { 3600 } else if unit == "days" { 86400 } else if unit == "weeks" { 604800 } else { 1 }
+    let r = try {
+        let v = Rat.int(uint.U512.parse_radix(mant, 10)?)
+        if exp > 200 || frac > 100 { fail std.Overflow { } }
+        let p = pow_rat(ten, exp)?
+        v = Rat.mul(v, if down { Rat { neg: false, num: p.den, den: p.num, hex: 0 } } else { p })?
+        let q = pow_rat(ten, frac)?
+        v = Rat.mul(v, Rat { neg: false, num: q.den, den: q.num, hex: 0 })?
+        Rat.mul(v, Rat.int(uint.U512.from_u64(scale)))?
+    } catch { _ => return c.no<Val>("number $text")? }
+    Val { ty: c.t.rat(r), w: [] }
+}
+/// The smallest integer type a literal fits: what it becomes when nothing else decides.
+pub fn C.mobile(mut c: C, a: Ast, v: Val) -> Val fails { Err } {
+    match c.ty(v.ty) {
+        .Rat { id } => {
+            let r = c.t.rats[id]
+            if !r.is_int() { return c.no<Val>("fractional number")? }
+            let n = std.num.max(r.num.bit_len() + (if r.neg { 1 } else { 0 }), 1)
+            if r.neg && r.num.is_power_of_two() { n -= 1 }
+            let bits = (n + 7) / 8 * 8
+            if bits > 256 { return c.no<Val>("number over 256 bits")? }
+            let t = c.t.of(if r.neg { Ty.Int { bits } } else { Ty.Uint { bits } })
+            Val { ty: t, w: vec1(c.ir.lit(rat_word(r))) }
+        }
+        .Lit { .. } => c.conv(a, v, STR, false)?
+        .Fns { .. } => {
+            let s = c.t.sets[set_id(c.ty(v.ty))].clone()
+            if s.cands.len() != 1 { return c.no<Val>("a choice of functions used as a value")? }
+            let (p, r, m) = c.cand_types(a, s.cands[0])?
+            let sig = c.t.sig(Sig { params: p, rets: r, mutability: m })
+            c.conv(a, v, c.t.of(if s.ext { Ty.Fe { sig } } else { Ty.Fi { sig } }), false)?
+        }
+        _ => v.clone()
+    }
+}
+pub fn set_id(t: Ty) -> u64 { if t is .Fns { id } { id } else { 0 } }
+
+fn int_fits(r: Rat, t: Ty) -> bool {
+    if !r.is_int() { return false }
+    match t {
+        .Uint { bits } => !r.neg && r.num.bit_len() <= bits
+        .Int { bits } => if r.neg { r.num.bit_len() < bits || (r.num.bit_len() == bits && r.num.is_power_of_two()) } else { r.num.bit_len() < bits }
+        _ => false
+    }
+}
+/// Can `from` turn into `to` without being asked?
+pub fn C.can(mut c: C, a: Ast, from: u64, to: u64) -> bool fails { Err } {
+    if from == to { return true }
+    let (f, t) = (c.ty(from), c.ty(to))
+    if t is .Udvt { .. } { return false }
+    match f {
+        .Rat { id } => { let r = c.t.rats[id]; if t is .FixB { n } { return r.num.is_zero() || (r.hex > 0 && r.hex == 2 * n) }; int_fits(r, t) }
+        .Lit { id } => match t { .Str { loc } | .Bytes { loc } => loc == LM, .FixB { n } => c.t.lits[id].len() <= n, _ => false }
+        .Uint { bits } => match t { .Uint { bits: b } => b >= bits, _ => false }
+        .Int { bits } => match t { .Int { bits: b } => b >= bits, _ => false }
+        .FixB { n } => match t { .FixB { n: m } => m >= n, _ => false }
+        .Pay => t == Ty.Addr
+        .Contract { id } => match t { .Contract { id: b } => a.lins[id].contains(b), _ => false }
+        .Bytes { .. } | .Str { .. } | .Arr { .. } | .Struct { .. } => {
+            let loc = c.t.loc(to)
+            // memory and calldata can't become a storage pointer or calldata
+            c.t.at(from, loc) == to && (loc == LM || loc == c.t.loc(from))
+        }
+        .Fns { id } => {
+            let s = c.t.sets[id].clone()
+            let (want, ext) = match t { .Fi { sig } => (sig, false), .Fe { sig } => (sig, true), _ => return false }
+            if ext != s.ext { return false }
+            for k in s.cands { if s.fixed && linked(a, k) { continue }; let (p, r, _m) = c.cand_types(a, k)?; if p == c.t.sigs[want].params && r == c.t.sigs[want].rets { return true } }
+            false
+        }
+        .Fi { sig } => match t { .Fi { sig: s } => c.t.sigs[sig].params == c.t.sigs[s].params && c.t.sigs[sig].rets == c.t.sigs[s].rets && promises(c.t.sigs[sig].mutability, c.t.sigs[s].mutability), _ => false }
+        .Fe { sig } => match t { .Fe { sig: s } => c.t.sigs[sig].params == c.t.sigs[s].params && c.t.sigs[sig].rets == c.t.sigs[s].rets && promises(c.t.sigs[sig].mutability, c.t.sigs[s].mutability), _ => false }
+        .Tuple { id } => match t {
+            .Tuple { id: k } => {
+                let (x, y) = (c.t.tuples[id].clone(), c.t.tuples[k].clone())
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() { if y[i] != NONE { if !c.can(a, x[i], y[i])? { return false } } }
+                true
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+fn num(ty: Ty) -> bool { match ty { .Uint { .. } | .Int { .. } => true, _ => false } }
+fn adr(ty: Ty) -> bool { match ty { .Addr | .Pay | .Contract { .. } => true, _ => false } }
+fn C.one(mut c: C, ty: u64, x: u64) -> Val { Val { ty, w: vec1(x) } }
+fn C.cut(mut c: C, a: Ast, t0: u64, x: u64) -> u64 fails { Err } {
+    let t = c.under(a, t0)?
+    match c.ty(t) {
+        .Uint { bits } => if bits == 256 { x } else { let m = c.ir.lit(low_mask(bits)); c.ir.op2(0x16, x, m) }
+        .Int { bits } => {
+            if bits == 256 { return x }
+            if c.ir.lit_of(x) is .Some(v) {
+                let neg = v.bit(bits - 1)
+                return c.ir.lit(if neg { v.bit_or(low_mask(bits).bit_not()) } else { v.bit_and(low_mask(bits)) })
+            }
+            let k = c.ir.n(bits / 8 - 1)
+            c.ir.op2(0x0b, k, x)
+        }
+        .Addr | .Pay | .Contract { .. } => { let m = c.ir.lit(low_mask(160)); c.ir.op2(0x16, x, m) }
+        .FixB { n } => if n == 32 { x } else { let m = c.ir.lit(high_mask(n)); c.ir.op2(0x16, x, m) }
+        .Bool => { let y = c.ir.not(x); c.ir.not(y) }
+        _ => x
+    }
+}
+fn C.shift(mut c: C, code: u8, by: u64, x: u64) -> u64 { let k = c.ir.n(by); c.ir.op2(code, k, x) }
+
+/// Can `from` turn into `to` when that is written out? Only what is certain to be wrong is refused here.
+fn C.may(mut c: C, a: Ast, from: u64, to: u64) -> bool fails { Err } {
+    if c.can(a, from, to)? { return true }
+    let (f, t) = (c.ty(from), c.ty(to))
+    let pays = match t { .Contract { id } => takes_ether(a, id), _ => false }
+    match f {
+        .Rat { id } => { let r = c.t.rats[id]; match t { .Uint { .. } | .Int { .. } | .FixB { .. } | .Bool => false, .Enum { id: e } => r.is_int() && !r.neg && r.num.lt(uint.U512.from_u64(a.enums[e].items.len())), .Addr => int_fits(r, Ty.Uint { bits: 160 }), .Pay => r.num.is_zero(), .Contract { .. } => false, _ => true } }
+        .Uint { bits } => match t { .Uint { .. } | .Enum { .. } => true, .Int { bits: b } => b == bits, .FixB { n } => 8 * n == bits, .Addr => bits == 160, .Pay | .Bool | .Contract { .. } => false, _ => true }
+        .Int { bits } => match t { .Int { .. } | .Enum { .. } => true, .Uint { bits: b } => b == bits, .FixB { .. } | .Addr | .Pay | .Bool | .Contract { .. } => false, _ => true }
+        .FixB { n } => match t { .FixB { .. } => true, .Uint { bits } => bits == 8 * n, .Addr => n == 20, .Pay | .Int { .. } | .Enum { .. } | .Bool | .Contract { .. } => false, _ => true }
+        .Addr | .Pay => match t { .Addr | .Pay => true, .Contract { .. } => f == Ty.Pay || !pays, .Uint { bits } => f == Ty.Addr && bits == 160, .FixB { n } => f == Ty.Addr && n == 20, .Int { .. } | .Enum { .. } | .Bool => false, _ => true }
+        .Contract { id } => match t { .Addr => true, .Pay => takes_ether(a, id), .Contract { .. } => false, .Uint { .. } | .Int { .. } | .FixB { .. } | .Enum { .. } | .Bool => false, _ => true }
+        .Enum { .. } => match t { .Uint { .. } => true, .Int { .. } | .FixB { .. } | .Addr | .Pay | .Contract { .. } | .Bool | .Enum { .. } => false, _ => true }
+        .Str { .. } => t is .Str { .. } | .Bytes { .. }
+        .Bytes { .. } => t is .Str { .. } | .Bytes { .. } | .FixB { .. }
+        _ => true
+    }
+}
+fn takes_ether(a: Ast, d: u64) -> bool {
+    if special(a, d, "receive") != NONE { return true }
+    let f = special(a, d, "fallback")
+    f != NONE && a.fns[f].mutability == "payable"
+}
+/// Whether a function declared `m` keeps what one declared `want` promises.
+pub fn promises(m: str, want: str) -> bool { m == want || (want != "payable" && level(m) < level(want)) || (m == "payable" && want == "nonpayable") }
+/// Converts, or refuses. `ask`: written as a conversion (`uint8(x)`).
+pub fn C.conv(mut c: C, a: Ast, v: Val, to: u64, ask: bool) -> Val fails { Err } {
+    if v.ty == to { return v.clone() }
+    let (f, t) = (c.ty(v.ty), c.ty(to))
+    if ask { if !c.may(a, v.ty, to)? { return c.wrong<Val>("Explicit type conversion not allowed from ${c.show(a, v.ty)} to ${c.show(a, to)}")? } }
+    if !ask { if !c.can(a, v.ty, to)? { return c.wrong<Val>("no implicit conversion from ${c.show(a, v.ty)} to ${c.show(a, to)}")? } }
+    match f {
+        .Rat { id } => {
+            let r = c.t.rats[id]
+            if !r.is_int() { return c.no<Val>("fractional number")? }
+            if t is .FixB { n } { let x = c.ir.lit(rat_word(r).wrapping_shl(256 - 8 * n)); return c.one(to, x) }
+            if t is .Uint { .. } | .Int { .. } { if !int_fits(r, t) { return c.wrong<Val>("number out of range")? } }
+            else if t is .Enum { .. } | .Addr | .Pay | .Contract { .. } { } else { return c.no<Val>("this conversion of a number")? }
+            let x = c.ir.lit(rat_word(r))
+            return c.one(to, x)
+        }
+        .Lit { id } => {
+            if t is .FixB { n } {
+                let s = c.t.lits[id].clone()
+                if s.len() > n { return c.wrong<Val>("string too long")? }
+                while s.len() < 32 { s.push(0) }
+                let x = c.ir.lit(uint.U256.from_be_slice(s) ?? uint.U256.ZERO)
+                return c.one(to, x)
+            }
+            if c.t.is_bytes(to) { let n = c.lit_mem(id); let x = c.ir.call(n, []); let y = c.ir.tmp(x); return c.one(to, y) }
+            return c.no<Val>("this conversion of a string")?
+        }
+        .Fns { id } => {
+            let s = c.t.sets[id].clone()
+            for k in s.cands {
+                if s.fixed && linked(a, k) { continue }
+                let (p, r, m) = c.cand_types(a, k)?
+                let want = match t { .Fi { sig } | .Fe { sig } => sig, _ => return c.no<Val>("function as a value")? }
+                if p != c.t.sigs[want].params || r != c.t.sigs[want].rets || !promises(m, c.t.sigs[want].mutability) { continue }
+                if s.ext {
+                    let .Some(own) = s.own else { return c.no<Val>("unbound external function")? }
+                    let sel = c.ir.lit(c.selector(a, k)?)
+                    return Val { ty: to, w: vec2(own.w[0], sel) }
+                }
+                let g = if s.fixed { k } else { c.virtual_of(a, k)? }
+                let fx = c.ask(a, g)?
+                let x = c.ir.x(X.FnPtr { f: fx })
+                return c.one(to, x)
+            }
+            return c.wrong<Val>("no function of that type")?
+        }
+        .Bytes { loc } | .Str { loc } => {
+            if t is .FixB { n } {
+                // the first n bytes, zero-padded
+                c.basics()
+                let m = c.ir.lit(high_mask(n))
+                let (data, len) = if loc == LC { (c.ir.op1(0x35, v.w[0]), v.w[1]) } else {
+                    let p0 = if loc == LS { let k = c.to_mem(a, v.ty)?; c.ir.call(k, v.w.clone()) } else { v.w[0] }
+                    let p = c.ir.tmp(p0)
+                    let q = c.ir.n(32)
+                    let at = c.ir.op2(0x01, p, q)
+                    (c.ir.op1(0x51, at), c.ir.op1(0x51, p))
+                }
+                if c.need("firstn") { c.yul("function firstn(w, n) -> r { r := w if lt(n, 32) { r := and(w, not(shr(mul(8, n), not(0)))) } }") }
+                let x0 = c.ir.call("firstn", vec2(data, len))
+                let x = c.ir.op2(0x16, x0, m)
+                return c.one(to, x)
+            }
+            if !c.t.is_bytes(to) { return c.no<Val>("conversion of bytes")? }
+            let to_loc = c.t.loc(to)
+            // `bytes(s)` keeps where it is
+            if to_loc == loc { return Val { ty: to, w: v.w.clone() } }
+            if to_loc != LM { return c.wrong<Val>("data can't move there")? }
+            let k = c.to_mem(a, v.ty)?
+            let x = c.ir.call(k, v.w.clone())
+            let y = c.ir.tmp(x)
+            return c.one(to, y)
+        }
+        .Arr { .. } | .Struct { .. } => {
+            let loc = c.t.loc(to)
+            if c.t.at(v.ty, loc) != to { return c.no<Val>("conversion between arrays")? }
+            if loc != LM { return c.wrong<Val>("data can't move there")? }
+            let k = c.to_mem(a, v.ty)?
+            let x = c.ir.call(k, v.w.clone())
+            let y = c.ir.tmp(x)
+            return c.one(to, y)
+        }
+        .Tuple { id } => {
+            let .Tuple { id: k } = t else { return c.wrong<Val>("tuple")? }
+            let (x, y) = (c.t.tuples[id].clone(), c.t.tuples[k].clone())
+            let w: Vec<u64> = []
+            let at: u64 = 0
+            for i in 0..x.len() {
+                let n = c.t.words(x[i])
+                if y[i] != NONE { let part = c.conv(a, Val { ty: x[i], w: v.w.slice(at, at + n) }, y[i], false)?; w.append_copy(part.w) }
+                at += n
+            }
+            return Val { ty: to, w }
+        }
+        .Fi { .. } | .Fe { .. } => return Val { ty: to, w: v.w.clone() }
+        _ => ()
+    }
+    if v.w.len() != 1 { return c.no<Val>("conversion from ${c.show(a, v.ty)}")? }
+    let x = v.w[0]
+    // widening never changes a clean word, except bytesN
+    if t is .Enum { id } {
+        if !num(f) { return c.no<Val>("conversion to an enum")? }
+        let y = c.ir.tmp(x)
+        let n = c.ir.n(a.enums[id].items.len())
+        let ok = c.ir.op2(0x10, y, n)
+        let no = c.ir.not(ok)
+        c.ir.st(S.PanicIf { c: no, code: 0x21 })
+        return c.one(to, y)
+    }
+    if f is .Enum { .. } { if !num(t) { return c.no<Val>("conversion from an enum")? }; let y = c.cut(a, to, x)?; return c.one(to, y) }
+    if f is .FixB { n } {
+        if t is .FixB { n: m } { if m >= n { return c.one(to, x) }; let y = c.cut(a, to, x)?; return c.one(to, y) }
+        // right-aligned: shift down
+        if num(t) || adr(t) { let y0 = c.shift(0x1c, 256 - 8 * n, x); let y = c.cut(a, to, y0)?; return c.one(to, y) }
+        return c.no<Val>("conversion from bytes$n")?
+    }
+    if t is .FixB { n } {
+        if !num(f) && !adr(f) { return c.no<Val>("conversion to bytes$n")? }
+        let y = c.shift(0x1b, 256 - 8 * n, x)
+        return c.one(to, y)
+    }
+    if (num(f) || adr(f)) && (num(t) || adr(t)) {
+        if c.can(a, v.ty, to)? { return c.one(to, x) }
+        let y = c.cut(a, to, x)?
+        return c.one(to, y)
+    }
+    c.no<Val>("conversion from ${c.show(a, v.ty)} to ${c.show(a, to)}")?
+}
+pub fn C.show(mut c: C, a: Ast, t: u64) -> str {
+    match c.ty(t) { .Rat { .. } => "a number", .Lit { .. } => "a string", .Map { .. } => "a mapping", .Fns { .. } => "a function", .Fi { .. } => "a function", .Tuple { .. } => "a tuple", .Meta { .. } => "a type", _ => c.inner(a, t) ?? "this" }
+}
+/// The type two operands meet in.
+pub fn C.common(mut c: C, a: Ast, x: Val, y: Val) -> u64 fails { Err } {
+    if c.can(a, y.ty, x.ty)? { return x.ty }
+    if c.can(a, x.ty, y.ty)? { return y.ty }
+    let mx = c.mobile(a, x)?
+    let my = c.mobile(a, y)?
+    if c.can(a, my.ty, mx.ty)? { return mx.ty }
+    if c.can(a, mx.ty, my.ty)? { return my.ty }
+    c.wrong<u64>("no common type for ${c.show(a, x.ty)} and ${c.show(a, y.ty)}")?
+}

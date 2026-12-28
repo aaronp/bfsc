@@ -1,0 +1,408 @@
+namespace bfsc
+
+// Statements and functions.
+
+/// New variables holding `v`; they may be assigned again.
+fn C.declare(mut c: C, name: str, v: Val) {
+    let ids: Vec<u64> = []
+    for x in v.w { let id = c.ir.fresh(); c.ir.st(S.Let { vars: vec1(id), x }); ids.push(id) }
+    c.locals.push(Local { name: name.clone(), ty: v.ty, v: ids })
+}
+/// `declare` for a name in the source, which the scope may not have already.
+fn C.local(mut c: C, a: Ast, id: u64, v: Val) fails { Err } {
+    let name = a.vars[id].name
+    if name != "" { for l in c.locals[c.scope..] { if l.name == name { c.at = a.vars[id].at; return c.wrong<()>("Identifier already declared: $name")? } } }
+    c.declare(name, v)
+}
+fn C.exit_to(mut c: C, id: u64) { c.ir.st(S.Exit { id }) }
+fn C.block(mut c: C, a: Ast, s: u64) -> u64 fails { Err } {
+    let was = c.ir.open()
+    if s != NONE { c.stmt(a, s)? }
+    c.ir.close(was)
+}
+/// Leaves when the condition doesn't hold.
+fn C.unless(mut c: C, a: Ast, q: u64, id: u64) fails { Err } {
+    let v = c.word(a, q, BOOL)?
+    let was = c.ir.open()
+    c.exit_to(id)
+    let b = c.ir.close(was)
+    let n = c.ir.not(v)
+    c.ir.st(S.If { c: n, a: b, b: NONE })
+}
+/// An expression for what it does.
+fn C.effect(mut c: C, a: Ast, e: u64) fails { Err } {
+    match a.ex[e] {
+        .Assign { op, a: x, b: y } => { let _ = c.assign(a, op, x, y, true)?; return }
+        .Un { op, a: x } if op == "++" || op == "--" => { let _ = c.unary(a, op, x, true)?; return }
+        .Post { op, a: x } => { let _ = c.unary(a, op, x, true)?; return }
+        _ => ()
+    }
+    let l = c.node(a, e)?
+    if l is .Many { items } { if items.len() == 0 { return } }
+    let v = c.read(a, l)?
+    for x in v.w { if !c.ir.simple(x) { c.ir.st(S.Do { x }) } }
+}
+pub fn C.stmt(mut c: C, a: Ast, s: u64) fails { Err } {
+    c.at = a.st_at[s]
+    match a.st[s] {
+        .Block { items, unchecked } => {
+            let (n, u, sc) = (c.locals.len(), c.unchecked, c.scope)
+            if unchecked { c.unchecked = true }
+            c.scope = n
+            for i in items { c.stmt(a, i)? }
+            c.scope = sc
+            c.unchecked = u
+            c.locals.truncate(n)
+        }
+        .Var { vars, init } => {
+            if vars.len() == 1 && vars[0] != NONE {
+                let v = a.vars[vars[0]]
+                let ty = c.tn(a, v.tn, c.contract, c.file, loc_of(v.loc))?
+                c.needs_loc(ty, v.loc)?
+                let x = if init == NONE { c.zero(a, ty)? } else { c.want(a, init, ty)? }
+                c.local(a, vars[0], x)?
+                if init == NONE && c.pointer(ty) { c.unset.push(c.locals[c.locals.len() - 1].v[0]) }
+                return
+            }
+            let x = c.e(a, init)?
+            let .Tuple { id } = c.ty(x.ty) else { return c.wrong<()>("expected several values")? }
+            let ts = c.t.tuples[id].clone()
+            if ts.len() != vars.len() { return c.wrong<()>("wrong number of values")? }
+            let at: u64 = 0
+            let made: Vec<Local> = []
+            for i in 0..ts.len() {
+                let n = c.t.words(ts[i])
+                if vars[i] != NONE {
+                    let v = a.vars[vars[i]]
+                    let ty = c.tn(a, v.tn, c.contract, c.file, loc_of(v.loc))?
+                    c.needs_loc(ty, v.loc)?
+                    let y = c.conv(a, Val { ty: ts[i], w: x.w.slice(at, at + n) }, ty, false)?
+                    c.local(a, vars[i], y)?
+                    made.push(c.locals[c.locals.len() - 1].clone())
+                }
+                at += n
+            }
+        }
+        .Expr { e } => c.effect(a, e)?
+        .If { c: q, a: x, b: y } => {
+            let v = c.word(a, q, BOOL)?
+            let was = c.unset.clone()
+            let p = c.block(a, x)?
+            let after = c.unset.clone()
+            c.unset = was
+            let r: u64 = if y == NONE { NONE } else { c.block(a, y)? }
+            c.also(after)
+            c.ir.st(S.If { c: v, a: p, b: r })
+        }
+        .While { c: q, body } => c.loop_(a, q, body, NONE, false)?
+        .DoWhile { c: q, body } => c.loop_(a, q, body, NONE, true)?
+        .For { init, c: q, post, body } => {
+            let (n, sc) = (c.locals.len(), c.scope)
+            c.scope = n
+            if init != NONE { c.stmt(a, init)? }
+            c.loop_(a, q, body, post, false)?
+            c.scope = sc
+            c.locals.truncate(n)
+        }
+        .Break | .Continue => { if c.brk == NONE { return c.wrong<()>("break or continue outside a loop")? }; c.exit_to(if a.st[s] is .Break { c.brk } else { c.cont }); c.jumps.append_copy(c.unset); c.unset = [] }
+        .Return { e } => {
+            if e != NONE {
+                let v = c.e(a, e)?
+                let r = c.rets.clone()
+                let want = c.ret_types(a)?
+                let x = if want.len() == 1 { c.conv(a, v, want[0], false)? } else { c.conv(a, v, c.t.tuple(want), false)? }
+                if r.len() != x.w.len() { return c.wrong<()>("returning the wrong number of values")? }
+                let w: Vec<u64> = []
+                for k in x.w { w.push(if r.len() == 1 { k } else { c.ir.tmp(k) }) }
+                for i in 0..r.len() { c.ir.set1(r[i], w[i]) }
+            } else { if c.ret_types(a)?.len() > 0 { return c.wrong<()>("Return arguments required.")? }; c.returns()? }
+            c.unset = []
+            c.exit_to(c.exit)
+        }
+        .Emit { e } => c.emit_event(a, e)?
+        .Revert { e } => { c.unset = []; let x = c.rev_error(a, e)?; c.ir.st(S.Do { x }) }
+        .Try { call, rets, body, catches } => c.try_(a, call, rets, body, catches)?
+        .Asm { text } => c.asm(a, text, a.st_at[s])?
+        .Hole => c.hole(a)?
+    }
+}
+/// A local of this type points at data that is elsewhere.
+fn C.pointer(c: C, ty: u64) -> bool { let l = c.t.loc(ty); l == LS || l == LC }
+/// Another way to get here: what it left unassigned may be unassigned.
+fn C.also(mut c: C, other: Vec<u64>) { for x in other { if !c.unset.contains(x) { c.unset.push(x) } } }
+/// The function ends here without a `return` value.
+fn C.returns(c: C) fails { Err } { for r in c.rets { if c.unset.contains(r) { return c.wrong<()>("a storage or calldata result may be returned before it is assigned")? } } }
+fn C.loop_(mut c: C, a: Ast, q: u64, body: u64, post: u64, last: bool) fails { Err } {
+    let (b, k) = (c.brk, c.cont)
+    let (brk, cont) = (c.ir.id(), c.ir.id())
+    c.brk = brk
+    c.cont = cont
+    let was = c.ir.open()
+    if !last && q != NONE { c.unless(a, q, brk)? }
+    let before = c.unset.clone()
+    let jumps = c.jumps.clone()
+    c.jumps = []
+    c.stmt(a, body)?
+    let jumped = c.jumps.clone()
+    c.also(jumped)
+    c.jumps = jumps
+    let x = c.ir.close(was)
+    let was2 = c.ir.open()
+    if post != NONE { c.effect(a, post)? }
+    if last { c.unless(a, q, brk)? }
+    let y = c.ir.close(was2)
+    if !last { c.unset = before }
+    c.brk = b
+    c.cont = k
+    c.ir.st(S.Loop { body: x, post: y, brk, cont })
+}
+fn C.try_(mut c: C, a: Ast, call: u64, rets: Vec<u64>, body: u64, catches: Vec<Catch>) fails { Err } {
+    let .Call { f, args, names } = a.ex[call] else { return c.wrong<()>("try needs a call")? }
+    let (ok, v) = c.call2(a, f, args, names, true)?
+    if ok == NONE { return c.wrong<()>("try needs an external call")? }
+    let (n, sc) = (c.locals.len(), c.scope)
+    c.scope = n
+    let start = c.unset.clone()
+    let was = c.ir.open()
+    if rets.len() > 0 {
+        let ts = c.var_types(a, rets, c.contract, c.file)?
+        let at: u64 = 0
+        let have: Vec<u64> = if c.ty(v.ty) is .Tuple { id } { c.t.tuples[id].clone() } else { vec1(v.ty) }
+        if have.len() != ts.len() { return c.wrong<()>("wrong number of values in try")? }
+        for i in 0..ts.len() { let k = c.t.words(have[i]); let x = c.conv(a, Val { ty: have[i], w: v.w.slice(at, at + k) }, ts[i], false)?; c.local(a, rets[i], x)?; at += k }
+    }
+    c.stmt(a, body)?
+    c.locals.truncate(n)
+    let good = c.ir.close(was)
+    let after = c.unset.clone()
+    let was2 = c.ir.open()
+    let done = c.ir.id()
+    let scope = c.ir.open()
+    if c.need("trysel") {
+        c.yul("function trysel() -> s { if gt(returndatasize(), 3) { returndatacopy(0, 0, 4) s := shr(224, mload(0)) } }
+function trystr() -> p { let n := returndatasize() if lt(n, 0x44) { leave } let q := mload(64) returndatacopy(q, 4, sub(n, 4)) let o := mload(q) if or(gt(o, 0xffffffffffffffff), gt(add(o, 0x24), n)) { leave } let m := add(q, o) let k := mload(m) if gt(k, 0xffffffffffffffff) { leave } let end := add(add(m, 32), k) if gt(end, add(q, sub(n, 4))) { leave } mstore(64, add(q, round32(add(add(o, 32), k)))) p := m }
+function trypanic() -> ok, x { if gt(returndatasize(), 0x23) { returndatacopy(0, 4, 32) ok := 1 x := mload(0) } }")
+    }
+    c.basics()
+    let any: u64 = NONE
+    for i in 0..catches.len() {
+        let k = catches[i]
+        for p in k.params { let v = a.vars[p]; if v.loc != "memory" && k.name != "Panic" { c.at = v.at; return c.wrong<()>("Data location must be \"memory\" for parameter in function")? } }
+        if k.name == "" { any = i; continue }
+        let s0 = c.ir.call("trysel", [])
+        let is_err = k.name == "Error"
+        let want = c.ir.n(if is_err { 0x08c379a0 } else { 0x4e487b71 })
+        let q = c.ir.op2(0x14, s0, want)
+        let o1 = c.ir.open()
+        let got = c.lets(if is_err { 1 } else { 2 }, c.ir.call(if is_err { "trystr" } else { "trypanic" }, []))
+        let o2 = c.ir.open()
+        c.unset = start.clone()
+        let x = Val { ty: if is_err { STR } else { U256 }, w: vec1(got[got.len() - 1]) }
+        if k.params.len() > 0 { c.declare(a.vars[k.params[0]].name, x) }
+        c.stmt(a, k.body)?
+        after.append_copy(c.unset)
+        c.locals.truncate(n)
+        c.exit_to(done)
+        let b2 = c.ir.close(o2)
+        c.ir.st(S.If { c: got[0], a: b2, b: NONE })
+        let b1 = c.ir.close(o1)
+        c.ir.st(S.If { c: q, a: b1, b: NONE })
+    }
+    if any == NONE { let x = c.ir.call("rev_bubble", []); c.ir.st(S.Do { x }) }
+    else {
+        let k = catches[any]
+        c.unset = start.clone()
+        if k.params.len() > 0 { let x = c.ir.call("retdata", []); c.declare(a.vars[k.params[0]].name, Val { ty: BYTES, w: vec1(x) }) }
+        c.stmt(a, k.body)?
+        after.append_copy(c.unset)
+        c.locals.truncate(n)
+    }
+    c.unset = []
+    c.also(after)
+    c.scope = sc
+    let inner = c.ir.close(scope)
+    c.ir.st(S.Scope { body: inner, id: done })
+    let bad = c.ir.close(was2)
+    c.ir.st(S.If { c: ok, a: good, b: bad })
+}
+fn outer(name: str, id: u64, x: u64) -> Outer { Outer { name: name.clone(), id, x } }
+fn C.asm(mut c: C, a: Ast, text: str, at: u64) fails { Err } {
+    let out: Vec<Outer> = []
+    let i = c.locals.len()
+    while i > c.floor {
+        i -= 1
+        let l = c.locals[i].clone()
+        if l.name == "" { continue }
+        let loc = c.t.loc(l.ty)
+        if l.v.len() == 2 {
+            let (p, q) = if loc == LC { ("offset", "length") } else { ("address", "selector") }
+            out.push(outer("${l.name}.$p", l.v[0], NONE))
+            out.push(outer("${l.name}.$q", l.v[1], NONE))
+        } else if loc == LS { out.push(outer("${l.name}.slot", l.v[0], NONE)); out.push(outer("${l.name}.offset", NONE, c.ir.n(0))) }
+        else { out.push(outer(l.name, l.v[0], NONE)) }
+    }
+    let ds: Vec<(str, Vec<Decl>)> = []
+    if c.contract != NONE { let m = a.members[c.contract]; for k in m.keys() { ds.push((k.clone(), m.lookup_str(k) ?? [])) } }
+    let m = a.scopes[c.file]
+    for k in m.keys() { ds.push((k.clone(), m.lookup_str(k) ?? [])) }
+    for d in ds {
+        let .Var { id } = d.1[0] else { continue }
+        if !text.contains(d.0) { continue }
+        if a.vars[id].constant {
+            let l = c.global(a, id)?
+            let v = c.read(a, l)?
+            if v.w.len() == 1 && c.t.is_value(v.ty) { let x = c.ir.tmp(v.w[0]); out.push(outer(d.0, NONE, x)) }
+        } else if c.slots.lookup(id) is .Some(p) { out.push(outer("${d.0}.slot", NONE, c.ir.n(p.0))); out.push(outer("${d.0}.offset", NONE, c.ir.n(p.1))) }
+    }
+    let Asm { assigned: set, used, touch, quits: stops } = c.ir.assembly(text, out, at)?
+    if touch > 0 { c.touch(a, touch)? }
+    for id in set {
+        c.point(id)
+        // either half of a calldata pointer counts as assigning it
+        for l in c.locals { if l.v.len() == 2 { if l.v[1] == id { let p = l.v[0]; c.point(p) } } }
+    }
+    for id in used { if c.unset.contains(id) { return c.wrong<()>("a storage or calldata pointer is used before it is assigned")? } }
+    if stops { c.unset = [] }
+    // values are clean everywhere else, so clean what the assembly wrote
+    for id in set {
+        for k in c.floor..c.locals.len() {
+            let l = c.locals[k].clone()
+            if l.v.len() != 1 || l.v[0] != id || !c.t.is_value(l.ty) || c.ty(l.ty) is .Fi { .. } { continue }
+            let v = c.ir.v(id)
+            let x = if c.ty(l.ty) is .Enum { .. } { v } else { c.cut(a, l.ty, v)? }
+            if x != v { c.ir.set1(id, x) }
+        }
+    }
+}
+
+// ── functions ────────────────────────────────────────────────────────────────
+
+fn C.ret_types(mut c: C, a: Ast) -> Vec<u64> fails { Err } { let k = c.now; if k == NONE { return [] }; c.fn_types(a, k)?.1 }
+/// The body of `f` inside its modifiers from the k-th on. Its parameters and results are the locals from `lo`.
+pub fn C.wrapped(mut c: C, a: Ast, f: u64, k: u64, lo: u64) fails { Err } {
+    let hi = c.locals.len()
+    let (ex, fl, con, fi, un, now) = (c.exit, c.floor, c.contract, c.file, c.unchecked, c.now)
+    let g = a.fns[f]
+    c.floor = lo
+    c.contract = g.contract
+    c.file = g.file
+    c.unchecked = false
+    let i = k
+    // a constructor's list also names its bases
+    while i < g.invokes.len() {
+        let ds = a.find_path(g.invokes[i].path, g.contract, g.file)
+        if ds.len() > 0 { if ds[0] is .Fn { .. } { break } }
+        if g.kind != "constructor" { return c.wrong<()>("unknown modifier ${g.invokes[i].path[0]}")? }
+        i += 1
+    }
+    let id = c.ir.id()
+    let was = c.ir.open()
+    if i == g.invokes.len() {
+        c.exit = id
+        c.now = f
+        c.stmt(a, g.body)?
+        c.returns()?
+    } else {
+        let inv = g.invokes[i]
+        c.at = inv.at
+        let ds = a.find_path(inv.path, g.contract, g.file)
+        let .Fn { id: m0 } = ds[0] else { return c.wrong<()>("modifier")? }
+        let m = if inv.path.len() > 1 { m0 } else { c.virtual_of(a, m0)? }
+        let mf = a.fns[m]
+        let ts = c.var_types(a, mf.params, mf.contract, mf.file)?
+        let vals = c.many(a, inv.args)?
+        if vals.len() != ts.len() { return c.wrong<()>("wrong number of arguments for ${mf.name}")? }
+        for j in 0..ts.len() { let v = c.conv(a, vals[j], ts[j], false)?; c.declare(a.vars[mf.params[j]].name, v) }
+        c.floor = hi
+        c.contract = mf.contract
+        c.file = mf.file
+        c.exit = id
+        c.now = NONE
+        c.holes.push(Hole { f, k: i + 1, lo, hi, exit: ex })
+        c.stmt(a, mf.body)?
+        let _ = c.holes.try_pop()
+        c.returns()?
+    }
+    let body = c.ir.close(was)
+    c.ir.st(S.Scope { body, id })
+    c.locals.truncate(hi)
+    c.exit = ex
+    c.floor = fl
+    c.contract = con
+    c.file = fi
+    c.unchecked = un
+    c.now = now
+}
+/// `_`: the rest of the modified function, which sees its own names only.
+fn C.hole(mut c: C, a: Ast) fails { Err } {
+    if c.holes.len() == 0 && c.own != NONE { if a.fns[c.own].kind == "modifier" { return } }
+    if c.holes.len() == 0 { return c.wrong<()>("_ outside a modifier")? }
+    let h = c.holes[c.holes.len() - 1].clone()
+    let _ = c.holes.try_pop()
+    let kept: Vec<Local> = c.locals.slice(h.hi, c.locals.len())
+    c.locals.truncate(h.hi)
+    let (b, k) = (c.brk, c.cont)
+    c.wrapped(a, h.f, h.k, h.lo)?
+    c.brk = b
+    c.cont = k
+    for l in move kept { c.locals.push(l) }
+    c.holes.push(h)
+}
+fn C.needs_loc(c: C, ty: u64, loc: str) fails { Err } { if loc == "" && c.t.loc(ty) != 0 { return c.wrong<()>("this type needs memory, storage or calldata")? }; if loc != "" && loc != "storage" && c.ty(ty) is .Map { .. } { return c.wrong<()>("a mapping is only valid in storage")? } }
+/// No name twice among these variables.
+fn C.unique(mut c: C, a: Ast, xs: Vec<u64>, ys: Vec<u64>) fails { Err } {
+    let seen: Vec<str> = []
+    let all = xs.clone()
+    all.append_copy(ys)
+    for v in all { let n = a.vars[v].name; if n == "" { continue }; if seen.contains(n) { c.at = a.vars[v].at; return c.wrong<()>("Identifier already declared: $n")? }; seen.push(n.clone()) }
+}
+/// Lowers function `f` to its place in the intermediate language.
+fn C.lower(mut c: C, a: Ast, f: u64) fails { Err } {
+    let g = a.fns[f]
+    let x = c.ir.func("f$f")
+    c.contract = g.contract
+    c.file = g.file
+    c.at = g.at
+    c.own = f
+    c.unset = []
+    c.unique(a, g.params, g.rets)?
+    let (pt, rt) = c.fn_types(a, f)?
+    for i in 0..pt.len() { c.needs_loc(pt[i], a.vars[g.params[i]].loc)? }
+    for i in 0..rt.len() { c.needs_loc(rt[i], a.vars[g.rets[i]].loc)? }
+    c.brk = NONE
+    c.locals = []
+    c.floor = 0
+    c.unchecked = false
+    let params: Vec<u64> = []
+    let rets: Vec<u64> = []
+    for i in 0..pt.len() { let v: Vec<u64> = []; for _j in 0..c.t.words(pt[i]) { let id = c.ir.fresh(); v.push(id); params.push(id) }; c.locals.push(Local { name: a.vars[g.params[i]].name.clone(), ty: pt[i], v }) }
+    let was = c.ir.open()
+    for i in 0..rt.len() {
+        let v: Vec<u64> = []
+        for _j in 0..c.t.words(rt[i]) { let id = c.ir.fresh(); v.push(id); rets.push(id) }
+        let named = a.vars[g.rets[i]].name != ""
+        // an unnamed result that the function falls through without setting is still its type's zero value
+        if (!c.t.is_value(rt[i]) && c.t.loc(rt[i]) == LM && (named || !ends(a, g.body))) || c.ty(rt[i]) is .Fi { .. } { let z = c.zero(a, rt[i])?; c.ir.set1(v[0], z.w[0]) }
+        if c.pointer(rt[i]) { c.unset.push(v[0]) }
+        c.locals.push(Local { name: a.vars[g.rets[i]].name.clone(), ty: rt[i], v })
+    }
+    c.rets = rets.clone()
+    c.wrapped(a, f, 0, 0)?
+    let body = c.ir.close(was)
+    c.ir.fns[x].params = params
+    c.ir.fns[x].rets = rets
+    c.ir.fns[x].body = body
+    c.ir.fns[x].defined = true
+}
+/// Whether a body's last statement returns or reverts.
+fn ends(a: Ast, s: u64) -> bool {
+    match a.st[s] {
+        .Block { items, .. } => items.len() > 0 && ends(a, items[items.len() - 1])
+        .Return { .. } | .Revert { .. } => true
+        .If { a: x, b: y, .. } => y != NONE && ends(a, x) && ends(a, y)
+        _ => false
+    }
+}
+pub fn C.drain(mut c: C, a: Ast) fails { Err } {
+    while c.todo.len() > 0 { let f = c.todo[c.todo.len() - 1]; let _ = c.todo.try_pop(); c.lower(a, f)? }
+}

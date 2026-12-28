@@ -1,0 +1,753 @@
+namespace bfsc
+
+// Calls: internal, external, creation, and everything built in.
+
+pub fn C.nothing(mut c: C) -> Val { Val { ty: c.t.tuple([]), w: [] } }
+/// `let vars := x` with vars never assigned again; returns them as words.
+fn C.lets(mut c: C, n: u64, x: u64) -> Vec<u64> {
+    if n == 0 { c.ir.st(S.Do { x }); return [] }
+    let vars: Vec<u64> = []
+    for _i in 0..n { let id = c.ir.fresh(); let _ = c.ir.frozen.insert(id); vars.push(id) }
+    c.ir.st(S.Let { vars: vars.clone(), x })
+    let w: Vec<u64> = []
+    for id in vars { w.push(c.ir.v(id)) }
+    w
+}
+fn C.result(mut c: C, rets: Vec<u64>, move w: Vec<u64>) -> Val { if rets.len() == 1 { Val { ty: rets[0], w } } else { Val { ty: c.t.tuple(rets.clone()), w } } }
+fn C.words_of(c: C, ts: Vec<u64>) -> u64 { let n: u64 = 0; for t in ts { n += c.t.words(t) }; n }
+fn C.conv_all(mut c: C, a: Ast, vals: Vec<Val>, params: Vec<u64>) -> Vec<u64> fails { Err } {
+    if vals.len() != params.len() { return c.wrong<Vec<u64>>("wrong number of arguments: ${vals.len()} for ${params.len()}")? }
+    let w: Vec<u64> = []
+    for i in 0..vals.len() { let v = c.conv(a, vals[i], params[i], false)?; w.append_copy(v.w) }
+    w
+}
+pub fn C.internal(mut c: C, a: Ast, f: u64, vals: Vec<Val>) -> Val fails { Err } {
+    let (p, r) = c.fn_types(a, f)?
+    let w = c.conv_all(a, vals, p)?
+    let g = c.ask(a, f)?
+    let x = c.ir.x(X.Call { f: g, args: w })
+    let out = c.lets(c.words_of(r), x)
+    c.result(r, out)
+}
+fn C.param_names(c: C, a: Ast, k: u64) -> Vec<str> { let v: Vec<str> = []; if k < GETTER { for p in a.fns[k].params { v.push(a.vars[p].name.clone()) } }; v }
+fn sorted(want: Vec<str>, names: Vec<str>, args: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if want.len() != names.len() { return out }
+    for n in want { let i = names.index_of(n) catch { _ => return [] }; out.push(args[i]) }
+    out
+}
+/// Which overload takes these arguments; NONE if none does. `fixed`: named through its contract, or attached to a value.
+fn C.pick(mut c: C, a: Ast, cands: Vec<u64>, vals: Vec<Val>, ext: bool, fixed: bool) -> u64 fails { Err } {
+    let hit: u64 = NONE
+    let key: Vec<u64> = []
+    for k in cands {
+        if !ext && k < GETTER {
+            let f = a.fns[k]
+            if f.vis == "external" && (f.contract == NONE || a.contracts[f.contract].kind != "library") { continue }
+            if f.vis == "private" && f.contract != c.contract { continue }
+        }
+        let (p, _r, _m) = c.cand_types(a, k)?
+        if p.len() != vals.len() { continue }
+        let ok = true
+        let copied = ext || (fixed && linked(a, k))
+        for i in 0..p.len() { if !c.can(a, vals[i].ty, if copied && c.t.loc(p[i]) == LC { c.t.at(p[i], LM) } else { p[i] })? { ok = false; break } }
+        if !ok { continue }
+        let s = c.sig_key(a, p)?
+        if hit != NONE { if s == key { continue }; return c.wrong<u64>("ambiguous call")? }
+        hit = k
+        key = s
+    }
+    hit
+}
+
+struct Opt { value: u64, gas: u64, salt: u64 }
+
+pub fn C.call(mut c: C, a: Ast, f: u64, args: Vec<u64>, names: Vec<str>) -> Val fails { Err } { c.call2(a, f, args, names, false)?.1 }
+/// `trying`: don't pass a failure on; the first result is whether the call succeeded.
+pub fn C.call2(mut c: C, a: Ast, f0: u64, args0: Vec<u64>, names: Vec<str>, trying: bool) -> (u64, Val) fails { Err } {
+    let f = f0
+    let opt_names: Vec<str> = []
+    let opt_args: Vec<u64> = []
+    while true {
+        match a.ex[f] {
+            .Opts { f: g, names: n, args: x } => { f = g; opt_names.append_cloned(n); opt_args.append_copy(x) }
+            .Tuple { items } if items.len() == 1 => { f = items[0] }
+            _ => break
+        }
+    }
+    let start = c.mark()
+    let l = c.node(a, f)?
+    let fv = c.read(a, l)?
+    let words = fv.w.clone()
+    let m0 = c.mark()
+    let args = args0.clone()
+    // named arguments, in the order of the parameters
+    let cands: Vec<u64> = []
+    let ty = c.ty(fv.ty)
+    if ty is .Fns { id } { cands = c.t.sets[id].cands.clone() }
+    if names.len() > 0 {
+        if ty is .Fns { id } {
+            let own: u64 = if c.t.sets[id].own is .Some(_) { if c.t.sets[id].ext { 0 } else { 1 } } else { 0 }
+            let keep: Vec<u64> = []
+            for k in cands { let want = c.param_names(a, k); if own == 1 && want.len() > 0 { let _ = want.try_remove(0) }; let s = sorted(want, names, args0); if s.len() == names.len() { keep.push(k); args = s } }
+            if keep.len() == 0 { return c.wrong<(u64, Val)>("no function takes these names")? }
+            // ponytail: overloads whose names agree in another order would need a second look
+            cands = keep
+        } else {
+            let vars: Vec<u64> = match ty {
+                .Meta { t } => match c.ty(t) { .Struct { id, .. } => a.structs[id].fields.clone(), _ => [] }
+                .New { t } => match c.ty(t) { .Contract { id } => { let k = ctor_of(a, id); if k == NONE { [] } else { a.fns[k].params.clone() } }, _ => [] }
+                _ => []
+            }
+            let want: Vec<str> = []
+            for v in vars { want.push(a.vars[v].name.clone()) }
+            args = sorted(want, names, args0)
+            if args.len() != args0.len() { return c.wrong<(u64, Val)>("these names don't match")? }
+        }
+    }
+    let o = Opt { value: NONE, gas: NONE, salt: NONE }
+    let ow: Vec<Val> = []
+    let om: Vec<Mark> = []
+    for i in 0..opt_args.len() { let v = c.want(a, opt_args[i], if opt_names[i] == "salt" { B32 } else { U256 })?; ow.push(v); om.push(c.mark()) }
+    match ty {
+        .Meta { t } => return (NONE, c.convert_to(a, t, args)?)
+        .Magic { m } => {
+            c.pin_opts(mut ow, om)
+            for i in 0..ow.len() { if opt_names[i] == "value" { o.value = ow[i].w[0] } else if opt_names[i] == "gas" { o.gas = ow[i].w[0] } }
+            return (NONE, c.builtin(a, m, words, args, o)?)
+        }
+        _ => ()
+    }
+    // an internal call works out what to call, and the `x` of `x.f(..)`, after its arguments
+    let late = false
+    let lists: Vec<Vec<u64>> = []
+    match ty {
+        .Fi { sig } => { late = true; lists.push(c.t.sigs[sig].params.clone()) }
+        .Fns { id } => if !c.t.sets[id].ext {
+            let own = c.t.sets[id].own is .Some(_)
+            let fixed = c.t.sets[id].fixed
+            for k in cands {
+                let (p, _) = c.fn_types(a, k)?
+                if own && p.len() > 0 { let _ = p.try_remove(0) }
+                if p.len() == args.len() && !(fixed && linked(a, k)) { late = true }
+                lists.push(p)
+            }
+        }
+        _ => ()
+    }
+    let vals = c.many_as(a, args, lists)?
+    let m1 = c.mark()
+    if late { c.later(start, m0, mut vals) }
+    else if m1.tick != m0.tick {
+        let i = ow.len()
+        while i > 0 { i -= 1; let w = ow[i].w.clone(); c.pin(mut w, om[i]); ow[i].w = w }
+        c.pin(mut words, m0)
+    }
+    for i in 0..ow.len() { if opt_names[i] == "value" { o.value = ow[i].w[0] } else if opt_names[i] == "gas" { o.gas = ow[i].w[0] } else { o.salt = ow[i].w[0] } }
+    match ty {
+        .New { t } => return c.create(a, t, vals, o, trying)?
+        .Fi { sig } => {
+            let s = c.t.sigs[sig].clone()
+            c.touch_call(a, s.mutability)?
+            let w = c.conv_all(a, vals, s.params)?
+            let x = c.ir.x(X.CallPtr { p: words[0], args: w, rets: c.words_of(s.rets) })
+            let out = c.lets(c.words_of(s.rets), x)
+            return (NONE, c.result(s.rets, out))
+        }
+        .Fe { sig } => {
+            let s = c.t.sigs[sig].clone()
+            c.touch_call(a, s.mutability)?
+            let w = c.conv_all(a, vals, s.params)?
+            return c.external(a, words[0], words[1], s.params, s.rets, if s.mutability == "view" || s.mutability == "pure" { 1 } else { 0 }, w, o, trying)?
+        }
+        .Fns { id } => {
+            let s = c.t.sets[id].clone()
+            // a contract's own functions and those attached with `using` are overloads of each other
+            if s.ext { if s.own is .Some(v) { if names.len() == 0 {
+                let more = c.attached(a, v, c.cand_name(a, cands[0]))?
+                if more.len() > 0 {
+                    let all: Vec<Val> = []
+                    all.push(Val { ty: v.ty, w: words.clone() })
+                    for x in vals { all.push(x.clone()) }
+                    if c.pick(a, more, all, false, true)? != NONE {
+                        if c.pick(a, cands, vals, true, true)? != NONE { return c.wrong<(u64, Val)>("ambiguous call")? }
+                        cands = more
+                        s.ext = false
+                    }
+                }
+            } } }
+            if s.ext {
+                let k = c.pick(a, cands, vals, true, true)?
+                if k == NONE { return c.wrong<(u64, Val)>("no overload takes these arguments")? }
+                if words.len() == 0 { return c.no<(u64, Val)>("external call without an address")? }
+                let (p, r, m) = c.cand_types(a, k)?
+                c.touch_call(a, m)?
+                if o.value != NONE && m != "payable" { return c.wrong<(u64, Val)>("value sent to a function that isn't payable")? }
+                let q = c.copied(p, vals)
+                let rr: Vec<u64> = []
+                for x in r { rr.push(c.t.at(x, LM)) }
+                let w = c.conv_all(a, vals, q)?
+                let sel = c.ir.lit(c.selector(a, k)?)
+                return c.external(a, words[0], sel, q, rr, if m == "view" || m == "pure" { 1 } else { 0 }, w, o, trying)?
+            }
+            let all: Vec<Val> = []
+            if s.own is .Some(v) { all.push(Val { ty: v.ty, w: words }) }
+            for v in vals { all.push(v.clone()) }
+            let k = c.pick(a, cands, all, false, s.fixed)?
+            if k == NONE { return c.wrong<(u64, Val)>("no overload of ${if cands.len() > 0 { c.cand_name(a, cands[0]) } else { "this" }} takes these arguments")? }
+            let kf = a.fns[k]
+            c.touch_call(a, if c.own == CONST { "view" } else { kf.mutability })?
+            if s.fixed && linked(a, k) {
+                if kf.contract == c.contract { return c.wrong<(u64, Val)>("Libraries cannot call their own functions externally.")? }
+                if opt_names.len() > 0 { return c.wrong<(u64, Val)>("Function call options can only be set on external function calls or contract creations.")? }
+                if late { return c.no<(u64, Val)>("a choice between internal and deployed functions of a library")? }
+                let (p, r) = c.fn_types(a, k)?
+                let q = c.copied(p, all)
+                let rr: Vec<u64> = []
+                for x in r { rr.push(if c.t.loc(x) == LC { c.t.at(x, LM) } else { x }) }
+                let w = c.conv_all(a, all, q)?
+                let sel = c.ir.lit(c.selector(a, k)?)
+                let to = c.ir.x(X.Lib { id: kf.contract })
+                // only a parameter that is itself a storage pointer goes as one; other data in storage is copied
+                let ps: Vec<u64> = []
+                for i in 0..p.len() { ps.push(if c.t.loc(p[i]) == LS { U256 } else { q[i] }) }
+                let (ok, got) = c.external(a, to, sel, ps, crossing(c, rr), 2, w, o, trying)?
+                return (ok, c.result(rr, got.w.clone()))
+            }
+            let g = if s.fixed { k } else { c.virtual_of(a, k)? }
+            let got = c.internal(a, g, all)?
+            if a.fns[g].body != NONE { if quits(a, a.fns[g].body) { c.unset = [] } }
+            return (NONE, got)
+        }
+        .Event { .. } | .Error { .. } => return c.wrong<(u64, Val)>("an event needs `emit`, and an error `revert`")?
+        _ => return c.wrong<(u64, Val)>("${c.show(a, fv.ty)} can't be called")?
+    }
+}
+fn C.pin_opts(mut c: C, mut ow: Vec<Val>, om: Vec<Mark>) { c.pin_all(mut ow, om) }
+pub fn ctor_of(a: Ast, id: u64) -> u64 { for f in a.contracts[id].fns { if a.fns[f].kind == "constructor" { return f } }; NONE }
+
+/// `T(x)`: a conversion, or a struct.
+fn C.convert_to(mut c: C, a: Ast, t: u64, args: Vec<u64>) -> Val fails { Err } {
+    if c.ty(t) is .Struct { id, .. } {
+        let ms = c.members(a, id)?
+        let want: Vec<u64> = []
+        for m in ms { want.push(c.t.at(m, LM)) }
+        let lists: Vec<Vec<u64>> = []
+        lists.push(want)
+        let vals = c.many_as(a, args, lists)?
+        if vals.len() != ms.len() { return c.wrong<Val>("a struct needs all its members")? }
+        let w: Vec<u64> = []
+        for i in 0..ms.len() { let v = c.conv(a, vals[i], c.t.at(ms[i], LM), false)?; if v.w.len() != 1 { return c.no<Val>("external function pointers in structs")? }; w.push(c.ir.tmp(v.w[0])) }
+        c.basics()
+        let n = c.ir.n(32 * ms.len())
+        let p0 = c.ir.call("alloc", vec1(n))
+        let p = c.ir.tmp(p0)
+        for i in 0..w.len() { let k = c.ir.n(32 * i); let at = c.ir.op2(0x01, p, k); c.ir.do_op(0x52, vec2(at, w[i])) }
+        return Val { ty: c.t.at(t, LM), w: vec1(p) }
+    }
+    if args.len() != 1 { return c.wrong<Val>("a conversion takes one argument")? }
+    let v = c.e(a, args[0])?
+    // `address(L)`: where the library is
+    if t == ADDR { if c.ty(v.ty) is .Meta { t: k } { if c.ty(k) is .Contract { id } { if a.contracts[id].kind == "library" { return Val { ty: ADDR, w: vec1(c.ir.x(X.Lib { id })) } } } } }
+    let loc = c.t.loc(v.ty)
+    c.conv(a, v, if loc != 0 && c.t.loc(t) != 0 { c.t.at(t, loc) } else { t }, true)?
+}
+
+fn list(prefix: str, n: u64) -> str { let v: Vec<str> = []; for i in 0..n { v.push("$prefix$i") }; std.text.join(v, ", ") }
+/// What crosses a call is copied, so calldata parameters are just memory here, and data goes from where it is.
+fn C.copied(mut c: C, p: Vec<u64>, vals: Vec<Val>) -> Vec<u64> {
+    let q: Vec<u64> = []
+    for i in 0..p.len() { let (l, from) = (c.t.loc(p[i]), c.t.loc(vals[i].ty)); q.push(if l == 0 || l == LS { p[i] } else { c.t.at(p[i], if from == 0 { LM } else { from }) }) }
+    q
+}
+/// how: 0 call, 1 staticcall, 2 delegatecall
+fn C.external(mut c: C, a: Ast, x: u64, sel: u64, ps: Vec<u64>, rs: Vec<u64>, how: u64, w: Vec<u64>, o: Opt, trying: bool) -> (u64, Val) fails { Err } {
+    c.basics()
+    let (np, nr) = (c.words_of(ps), c.words_of(rs))
+    let name = "x${if how == 0 { "c" } else if how == 1 { "v" } else { "d" }}${if trying { "t" } else { "" }}${if o.value != NONE { "e" } else { "" }}${if o.gas != NONE { "g" } else { "" }}_${key(ps)}__${key(rs)}"
+    if c.need(name) {
+        let enc = c.enc_all(a, ps)?
+        let dec = c.dec_all(a, rs, "m")?
+        let size: u64 = 0
+        let dyn = false
+        for r in rs { size += c.head(a, r)?; if c.dynamic(a, r)? { dyn = true } }
+        let params: Vec<str> = []
+        params.push("x, sel")
+        if o.value != NONE { params.push("val") }
+        if o.gas != NONE { params.push("g") }
+        if np > 0 { params.push(list("a", np)) }
+        let outs: Vec<str> = []
+        if trying { outs.push("ok") }
+        if nr > 0 { outs.push(list("r", nr)) }
+        let g = if o.gas != NONE { "g" } else { "gas()" }
+        let to = if how == 2 { "delegatecall($g, x, " } else if how == 1 { "staticcall($g, x, " } else { "call($g, x, ${if o.value != NONE { "val" } else { "0" }}, " }
+        let area = if dyn { 0 } else { size }
+        let read = if dyn { "let n := returndatasize() returndatacopy(p, 0, n)" } else { "let n := $size if gt(n, returndatasize()) { n := returndatasize() }" }
+        let done = if nr > 0 { "$read mstore(64, add(p, round32(n))) ${list("r", nr)} := $dec(p, add(p, n))" } else { "" }
+        let ea = if np > 0 { "${list("a", np)}, " } else { "" }
+        c.yul("function $name(${std.text.join(params, ", ")})${if outs.len() > 0 { " -> ${std.text.join(outs, ", ")}" } else { "" }} { ${if nr == 0 { "revert_if(iszero(extcodesize(x)))" } else { "" }} let p := mload(64) mstore(p, shl(224, sel)) let end := $enc(${ea}add(p, 4)) ${if trying { "ok := " } else { "let ok := " }}${to}p, sub(end, p), p, $area) ${if trying { "if ok { $done }" } else { "if iszero(ok) { rev_bubble() } $done" }} }")
+    }
+    let args = vec2(x, sel)
+    if o.value != NONE { args.push(o.value) }
+    if o.gas != NONE { args.push(o.gas) }
+    args.append_copy(w)
+    let call = c.ir.call(name, args)
+    if !trying { let out = c.lets(nr, call); return (NONE, c.result(rs, out)) }
+    let out = c.lets(nr + 1, call)
+    let ok = out[0]
+    let rest: Vec<u64> = out.slice(1, out.len())
+    (ok, c.result(rs, rest))
+}
+fn C.create(mut c: C, a: Ast, t: u64, vals: Vec<Val>, o: Opt, trying: bool) -> (u64, Val) fails { Err } {
+    c.basics()
+    match c.ty(t) {
+        .Contract { id } => {
+            c.touch(a, 2)?
+            let k = ctor_of(a, id)
+            let ps: Vec<u64> = if k == NONE { [] } else { c.fn_types(a, k)?.0 }
+            // before the code is copied to free memory, which finding a `mapping(string => ..)` slot also uses
+            let w: Vec<u64> = []
+            for x in c.conv_all(a, vals, ps)? { w.push(c.ir.tmp(x)) }
+            let obj = c.object(id, true)
+            let np = c.words_of(ps)
+            let name = "new${obj}_${key(ps)}${if o.salt != NONE { "s" } else { "" }}"
+            if c.need(name) {
+                let enc = c.enc_all(a, ps)?
+                c.yul("function $name(p, n, v, s${if np > 0 { ", ${list("a", np)}" } else { "" }}) -> x { let end := $enc(${if np > 0 { "${list("a", np)}, " } else { "" }}add(p, n)) x := ${if o.salt != NONE { "create2(v, p, sub(end, p), s)" } else { "create(v, p, sub(end, p))" }} }")
+            }
+            let f = c.ir.n(64)
+            let p0 = c.ir.op1(0x51, f)
+            let p = c.ir.tmp(p0)
+            let from = c.ir.x(X.Offset { obj })
+            let n = c.ir.x(X.Size { obj })
+            c.ir.do_op(0x39, vec3(p, from, n))
+            let v = if o.value == NONE { c.ir.n(0) } else { o.value }
+            let s = if o.salt == NONE { c.ir.n(0) } else { o.salt }
+            let args = vec3(p, n, v)
+            args.push(s)
+            args.append_copy(w)
+            let call = c.ir.call(name, args)
+            let x = c.ir.tmp(call)
+            if !trying {
+                let bad = c.ir.not(x)
+                let was = c.ir.open()
+                let r = c.ir.call("rev_bubble", [])
+                c.ir.st(S.Do { x: r })
+                let b = c.ir.close(was)
+                c.ir.st(S.If { c: bad, a: b, b: NONE })
+            }
+            (x, Val { ty: t, w: vec1(x) })
+        }
+        .Arr { .. } | .Bytes { .. } | .Str { .. } => {
+            if vals.len() != 1 { return c.wrong<(u64, Val)>("new array needs a length")? }
+            let n = c.conv(a, vals[0], U256, false)?
+            let f = c.new_array(a, t)?
+            let x = c.ir.call(f, n.w)
+            (NONE, Val { ty: t, w: vec1(c.ir.tmp(x)) })
+        }
+        _ => c.wrong<(u64, Val)>("new of this type")?
+    }
+}
+
+/// Encodes values into new `bytes`. sel: a word to put in front, or NONE.
+fn C.encode(mut c: C, a: Ast, vals: Vec<Val>, sel: u64, packed: bool) -> u64 fails { Err } {
+    c.basics()
+    let ts: Vec<u64> = []
+    let w: Vec<u64> = []
+    for v in vals { let m = c.mobile(a, v)?; ts.push(m.ty); w.append_copy(m.w) }
+    let enc = if packed { c.enc_packed(a, ts)? } else { c.enc_all(a, ts)? }
+    let n = w.len()
+    let name = "by${if sel != NONE { "s" } else { "" }}$enc"
+    if c.need(name) {
+        let ps = if n > 0 { list("a", n) } else { "" }
+        let start: u64 = if sel != NONE { 36 } else { 32 }
+        c.yul("function $name(${if sel != NONE { if n > 0 { "sel, " } else { "sel" } } else { "" }}$ps) -> p { p := mload(64) ${if sel != NONE { "mstore(add(p, 32), sel)" } else { "" }} let end := $enc($ps${if n > 0 { ", " } else { "" }}add(p, $start)) mstore(p, sub(sub(end, p), 32)) mstore(64, round32(end)) }")
+    }
+    let args: Vec<u64> = if sel != NONE { vec1(sel) } else { [] }
+    args.append_copy(w)
+    let x = c.ir.call(name, args)
+    c.ir.tmp(x)
+}
+fn C.mem_bytes(mut c: C, a: Ast, v: Val) -> u64 fails { Err } {
+    // a string is as good as bytes here
+    let t = if c.ty(v.ty) is .Str { .. } { STR } else { BYTES }
+    let x = c.conv(a, v, t, false)?
+    c.ir.tmp(x.w[0])
+}
+/// Evaluates a reverting helper only when `bad` holds.
+fn C.rev_when(mut c: C, bad: u64, call: u64) {
+    let was = c.ir.open()
+    c.ir.st(S.Do { x: call })
+    let b = c.ir.close(was)
+    c.ir.st(S.If { c: bad, a: b, b: NONE })
+}
+/// A call that reverts with Error(string).
+fn C.rev_string(mut c: C, a: Ast, v: Val) -> u64 fails { Err } {
+    if c.ty(v.ty) is .Lit { id } {
+        let s = c.t.lits[id].clone()
+        let name = "rev_s${std.text.to_hex(s.clone())}"
+        if c.need(name) { c.yul("function $name() { let p := mload(64) mstore(p, shl(224, 0x08c379a0)) mstore(add(p, 4), 32) mstore(add(p, 36), ${s.len()}) ${chunks(s, "add(p, 68)")} revert(p, ${68 + (s.len() + 31) / 32 * 32}) }") }
+        return c.ir.call(name, [])
+    }
+    let m = c.conv(a, v, STR, false)?
+    let e = c.enc_all(a, vec1(STR))?
+    if c.need("rev_str") { c.yul("function rev_str(s) { let p := mload(64) mstore(p, shl(224, 0x08c379a0)) revert(p, sub($e(s, add(p, 4)), p)) }") }
+    c.ir.call("rev_str", m.w)
+}
+/// A call that reverts with the custom error in expression `e`.
+pub fn C.rev_error(mut c: C, a: Ast, e: u64) -> u64 fails { Err } {
+    let .Call { f, args, names } = a.ex[e] else { return c.wrong<u64>("expected an error")? }
+    let l = c.node(a, f)?
+    let v = c.read(a, l)?
+    let .Error { id } = c.ty(v.ty) else { return c.wrong<u64>("expected an error")? }
+    if !c.errors.contains(id) { c.errors.push(id) }
+    let k = a.errors[id]
+    let list_args = args.clone()
+    if names.len() > 0 { let want: Vec<str> = []; for p in k.params { want.push(a.vars[p].name.clone()) }; list_args = sorted(want, names, args) }
+    let ts = c.var_types(a, k.params, k.contract, k.file)?
+    let vals = c.many(a, list_args)?
+    let w = c.conv_all(a, vals, ts)?
+    let name = "rev_e$id"
+    if c.need(name) {
+        c.basics()
+        let enc = c.enc_all(a, ts)?
+        let sel = hex(hash4("${k.name}(${c.canon_list(a, ts)?})").wrapping_shl(224))
+        let ps = if w.len() > 0 { "${list("a", w.len())}, " } else { "" }
+        c.yul("function $name(${if w.len() > 0 { list("a", w.len()) } else { "" }}) { let p := mload(64) mstore(p, $sel) revert(p, sub($enc(${ps}add(p, 4)), p)) }")
+    }
+    c.ir.call(name, w)
+}
+pub fn C.event_hash(mut c: C, a: Ast, id: u64) -> uint.U256 fails { Err } {
+    let e = a.events[id]
+    let ts = c.var_types(a, e.params, e.contract, e.file)?
+    hash32(std.bytes.of_str("${e.name}(${c.canon_list(a, ts)?})"))
+}
+/// The topic an indexed value of reference type `t` gives.
+fn C.topic(mut c: C, a: Ast, x: Val, t: u64) -> u64 fails { Err } {
+    let one: Vec<Val> = []
+    let loc = c.t.loc(x.ty)
+    one.push(c.conv(a, x, if loc != 0 { c.t.at(t, loc) } else { t }, false)?)
+    let p = c.encode(a, one, NONE, true)?
+    let h = c.ir.call("hashm", vec1(p))
+    c.ir.tmp(h)
+}
+pub fn C.emit_event(mut c: C, a: Ast, e: u64) fails { Err } {
+    c.touch(a, 2)?
+    let .Call { f, args, names } = a.ex[e] else { return c.wrong<()>("expected an event")? }
+    let l = c.node(a, f)?
+    let .Val { v } = l else { return c.wrong<()>("expected an event")? }
+    if !(c.ty(v.ty) is .Event { .. }) { return c.wrong<()>("expected an event")? }
+    let list_args = args.clone()
+    if names.len() > 0 { let want: Vec<str> = []; for p in a.events[v.w[0]].params { want.push(a.vars[p].name.clone()) }; list_args = sorted(want, names, args) }
+    // solc's order: what is indexed, last first, then the rest. ponytail: of the first overload with this many arguments
+    let order: Vec<u64> = []
+    for k in v.w { if order.len() == 0 && a.events[k].params.len() == list_args.len() {
+        let n = list_args.len()
+        for i in 0..n { if a.vars[a.events[k].params[n - 1 - i]].indexed { order.push(n - 1 - i) } }
+        for i in 0..n { if !a.vars[a.events[k].params[i]].indexed { order.push(i) } }
+    } }
+    if order.len() != list_args.len() { return c.wrong<()>("no event takes these arguments")? }
+    // an indexed array, string or struct is hashed as soon as it is evaluated: what comes after can change it
+    let got: Vec<Val> = []
+    let marks: Vec<Mark> = []
+    let hashed: Vec<u64> = []
+    let first = v.w[0]
+    for k in v.w { if a.events[k].params.len() == order.len() { first = k; break } }
+    let want = c.var_types(a, a.events[first].params, a.events[first].contract, a.events[first].file)?
+    for i in order {
+        let x = c.e(a, list_args[i])?
+        let h = NONE
+        if a.vars[a.events[first].params[i]].indexed && !c.t.is_value(want[i]) { if c.can(a, x.ty, want[i])? { h = c.topic(a, x, want[i])? } }
+        got.push(x)
+        hashed.push(h)
+        marks.push(c.mark())
+    }
+    c.pin_all(mut got, marks)
+    let vals: Vec<Val> = []
+    for i in 0..order.len() { let at = order.index_of(i) catch { _ => 0 }; vals.push(got[at].clone()) }
+    let id: u64 = NONE
+    for k in v.w {
+        let ts = c.var_types(a, a.events[k].params, a.events[k].contract, a.events[k].file)?
+        if ts.len() != vals.len() { continue }
+        let ok = true
+        for i in 0..ts.len() { if !c.can(a, vals[i].ty, ts[i])? { ok = false } }
+        if ok { id = k; break }
+    }
+    if id == NONE { return c.wrong<()>("no event takes these arguments")? }
+    if !c.events.contains(id) { c.events.push(id) }
+    let ev = a.events[id]
+    let ts = c.var_types(a, ev.params, ev.contract, ev.file)?
+    let topics: Vec<u64> = []
+    if !ev.anonymous { topics.push(c.ir.lit(c.event_hash(a, id)?)) }
+    let dt: Vec<u64> = []
+    let dw: Vec<u64> = []
+    for i in 0..ts.len() {
+        if a.vars[ev.params[i]].indexed {
+            if c.t.is_value(ts[i]) { let x = c.conv(a, vals[i], ts[i], false)?; if x.w.len() != 1 { return c.no<()>("indexed function pointer")? }; topics.push(c.ir.tmp(x.w[0])) }
+            else {
+                let at = order.index_of(i) catch { _ => 0 }
+                topics.push(if id == first && hashed[at] != NONE { hashed[at] } else { c.topic(a, vals[i], ts[i])? })
+            }
+        } else {
+            // straight from where it is: no copy to memory first
+            let loc = c.t.loc(vals[i].ty)
+            let t = if loc != 0 && c.t.loc(ts[i]) != 0 { c.t.at(ts[i], loc) } else { ts[i] }
+            let x = c.conv(a, vals[i], t, false)?
+            dt.push(t)
+            dw.append_copy(x.w)
+        }
+    }
+    let q = c.ir.n(64)
+    let p0 = c.ir.op1(0x51, q)
+    let p = c.ir.tmp(p0)
+    let enc = c.enc_all(a, dt)?
+    dw.push(p)
+    let e0 = c.ir.call(enc, dw)
+    let end = c.ir.tmp(e0)
+    let n = c.ir.op2(0x03, end, p)
+    let all = vec2(p, n)
+    if topics.len() > 4 { return c.wrong<()>("more than three indexed parameters")? }
+    all.append_copy(topics)
+    c.ir.do_op((0xa0 + topics.len()).to_u8(), all)
+}
+
+fn C.builtin(mut c: C, a: Ast, m: Mg, words: Vec<u64>, args: Vec<u64>, o: Opt) -> Val fails { Err } {
+    c.basics()
+    match m {
+        .Require => {
+            let q = c.word(a, args[0], BOOL)?
+            if args.len() == 1 { let bad = c.ir.not(q); c.ir.st(S.RevertIf { c: bad }); return c.nothing() }
+            let mk = c.mark()
+            let is_error = false
+            if a.ex[args[1]] is .Call { f, .. } { if c.is_error(a, f) { is_error = true } }
+            let call = if is_error { c.rev_error(a, args[1])? } else { let v = c.e(a, args[1])?; c.rev_string(a, v)? }
+            let qs = vec1(q)
+            c.pin(mut qs, mk)
+            let bad = c.ir.not(qs[0])
+            c.rev_when(bad, call)
+            return c.nothing()
+        }
+        .Revert => {
+            c.unset = []
+            if args.len() == 0 { let one = c.ir.n(1); c.ir.st(S.RevertIf { c: one }); return c.nothing() }
+            let v = c.e(a, args[0])?
+            let x = c.rev_string(a, v)?
+            c.ir.st(S.Do { x })
+            return c.nothing()
+        }
+        .Decode => {
+            let v = c.e(a, args[0])?
+            let ts: Vec<u64> = []
+            let items = match a.ex[args[1]] { .Tuple { items } => items.clone(), _ => vec1(args[1]) }
+            for i in items {
+                let l = c.node(a, i)?
+                let .Val { v: tv } = l else { return c.wrong<Val>("abi.decode needs types")? }
+                let .Meta { t } = c.ty(tv.ty) else { return c.wrong<Val>("abi.decode needs types")? }
+                ts.push(c.t.at(t, LM))
+            }
+            let (from, n, src) = if c.t.loc(v.ty) == LC { (v.w[0], v.w[1], "c") } else {
+                let p = c.mem_bytes(a, v)?
+                let k = c.ir.n(32)
+                (c.ir.op2(0x01, p, k), c.ir.op1(0x51, p), "m")
+            }
+            let s = c.ir.tmp(from)
+            let end = c.ir.op2(0x01, s, n)
+            let f = c.dec_all(a, ts, src)?
+            let x = c.ir.call(f, vec2(s, end))
+            let out = c.lets(c.words_of(ts), x)
+            return c.result(ts, out)
+        }
+        _ => ()
+    }
+    if m == Mg.EncodeCall {
+        let l = c.node(a, args[0])?
+        let fv = c.read(a, l)?
+        let items = match a.ex[args[1]] { .Tuple { items } => items.clone(), _ => vec1(args[1]) }
+        let vals = c.many(a, items)?
+        let (ps, sel) = match c.ty(fv.ty) {
+            .Fns { id } => { let k = c.t.sets[id].cands.clone(); if k.len() != 1 { return c.no<Val>("abi.encodeCall of an overloaded function")? }; if linked(a, k[0]) { return c.wrong<Val>("abi.encodeCall can't be used with a library's function")? }; let (p, _r, _m) = c.cand_types(a, k[0])?; (p, c.ir.lit(c.selector(a, k[0])?.wrapping_shl(224))) }
+            .Fe { sig } => { let p = c.t.sigs[sig].params.clone(); (p, c.shift(0x1b, 224, fv.w[1])) }
+            _ => return c.wrong<Val>("abi.encodeCall needs a function")?
+        }
+        if ps.len() != vals.len() { return c.wrong<Val>("wrong number of arguments")? }
+        let out: Vec<Val> = []
+        for i in 0..ps.len() { out.push(c.conv(a, vals[i], c.t.at(ps[i], LM), false)?) }
+        return Val { ty: BYTES, w: vec1(c.encode(a, out, sel, false)?) }
+    }
+    match m { .BlockHash | .BlobHash | .GasLeft | .Static => c.touch(a, 1)?, .Call | .Delegate | .Send | .Transfer | .SelfDestruct | .Push | .Pop => c.touch(a, 2)?, _ => () }
+    if (m == Mg.AddMod || m == Mg.MulMod) && args.len() == 3 {
+        // from the last argument to the first, as solc does
+        let z = c.want(a, args[2], U256)?
+        let k = c.ir.tmp(z.w[0])
+        let bad = c.ir.not(k)
+        c.ir.st(S.PanicIf { c: bad, code: 0x12 })
+        let two = c.many(a, vec2(args[1], args[0]))?
+        let y = c.conv(a, two[0], U256, false)?
+        let x = c.conv(a, two[1], U256, false)?
+        return c.one(U256, c.ir.x(X.Op { code: if m == Mg.AddMod { 0x08 } else { 0x09 }, args: vec3(x.w[0], y.w[0], k) }))
+    }
+    let vals = c.many(a, args)?
+    let n = vals.len()
+    let need: u64 = match m { .Keccak | .Sha256 | .Ripemd | .Assert | .BlockHash | .BlobHash | .SelfDestruct | .Call | .Static | .Delegate | .Send | .Transfer | .Wrap | .Unwrap => 1, .AddMod | .MulMod => 3, .Ecrecover => 4, .GasLeft => 0, _ => NONE }
+    if need != NONE && need != n { return c.wrong<Val>("wrong number of arguments")? }
+    match m {
+        .Assert => { let q = c.conv(a, vals[0], BOOL, false)?; let bad = c.ir.not(q.w[0]); c.ir.st(S.PanicIf { c: bad, code: 1 }); c.nothing() }
+        .Keccak => {
+            let v = vals[0]
+            if c.ty(v.ty) is .Lit { id } { let s = c.t.lits[id].clone(); return c.one(B32, c.ir.lit(hash32(s))) }
+            if !c.t.is_bytes(v.ty) { return c.wrong<Val>("keccak256 of ${c.show(a, v.ty)}")? }
+            if c.t.loc(v.ty) == LC { return c.one(B32, c.ir.call("hashc", v.w.clone())) }
+            let p = c.mem_bytes(a, v)?
+            c.one(B32, c.ir.call("hashm", vec1(p)))
+        }
+        .Sha256 | .Ripemd => {
+            let p = c.mem_bytes(a, vals[0])?
+            if c.need("prehash") { c.yul("function prehash(p, which) -> r { if iszero(staticcall(gas(), which, add(p, 32), mload(p), 0, 32)) { rev_bubble() } r := mload(0) }") }
+            let k = c.ir.n(if m == Mg.Sha256 { 2 } else { 3 })
+            let x = c.ir.call("prehash", vec2(p, k))
+            let y = c.ir.tmp(x)
+            if m == Mg.Sha256 { c.one(B32, y) } else { c.one(B20, c.shift(0x1b, 96, y)) }
+        }
+        .Ecrecover => {
+            if c.need("ecrec") { c.yul("function ecrec(h, v, r, s) -> x { let p := mload(64) mstore(p, h) mstore(add(p, 32), v) mstore(add(p, 64), r) mstore(add(p, 96), s) mstore(0, 0) if iszero(staticcall(gas(), 1, p, 128, 0, 32)) { rev_bubble() } x := mload(0) }") }
+            let ts = vec3(B32, U8, B32)
+            ts.push(B32)
+            let w = c.conv_all(a, vals, ts)?
+            let x = c.ir.call("ecrec", w)
+            c.one(ADDR, c.ir.tmp(x))
+        }
+        .BlockHash => { let x = c.conv(a, vals[0], U256, false)?; c.one(B32, c.ir.op1(0x40, x.w[0])) }
+        .BlobHash => { let x = c.conv(a, vals[0], U256, false)?; c.one(B32, c.ir.op1(0x49, x.w[0])) }
+        .GasLeft => { let x = c.ir.op0(0x5a); c.one(U256, c.ir.tmp(x)) }
+        .SelfDestruct => { let x = c.conv(a, vals[0], PAY, false)?; c.ir.do_op(0xff, x.w); c.nothing() }
+        .Wrap => { let u = c.under(a, words[0])?; let x = c.conv(a, vals[0], u, false)?; Val { ty: words[0], w: x.w.clone() } }
+        .Unwrap => { let u = c.under(a, words[0])?; if vals[0].ty != words[0] { return c.wrong<Val>("unwrap of another type")? }; Val { ty: u, w: vals[0].w.clone() } }
+        .Encode => Val { ty: BYTES, w: vec1(c.encode(a, vals, NONE, false)?) }
+        .EncodePacked => Val { ty: BYTES, w: vec1(c.encode(a, vals, NONE, true)?) }
+        .Concat => {
+            let str_ = c.ty(words[0]) is .Str { .. }
+            for v in vals { let ok = match c.ty(v.ty) { .Str { .. } => str_, .Bytes { .. } => !str_, .FixB { .. } => !str_, .Lit { .. } => true, _ => false }; if !ok { return c.wrong<Val>("concat of ${c.show(a, v.ty)}")? } }
+            Val { ty: if str_ { STR } else { BYTES }, w: vec1(c.encode(a, vals, NONE, true)?) }
+        }
+        .EncodeSel | .EncodeSig => {
+            if n == 0 { return c.wrong<Val>("wrong number of arguments")? }
+            let sel = if m == Mg.EncodeSel { c.conv(a, vals[0], B4, false)?.w[0] } else if c.ty(vals[0].ty) is .Lit { id } {
+                let h = hash32(c.t.lits[id])
+                c.ir.lit(h.bit_and(high_mask(4)))
+            } else { let p = c.mem_bytes(a, vals[0])?; let h = c.ir.call("hashm", vec1(p)); let k = c.ir.lit(high_mask(4)); c.ir.op2(0x16, h, k) }
+            let s = c.ir.tmp(sel)
+            let rest: Vec<Val> = vals.slice(1, n)
+            Val { ty: BYTES, w: vec1(c.encode(a, rest, s, false)?) }
+        }
+        .Call | .Static | .Delegate => {
+            let p = c.mem_bytes(a, vals[0])?
+            let g = if o.gas == NONE { c.ir.op0(0x5a) } else { o.gas }
+            let k = c.ir.n(32)
+            let from = c.ir.op2(0x01, p, k)
+            let len = c.ir.op1(0x51, p)
+            let z = c.ir.n(0)
+            let w = vec2(g, words[0])
+            if m == Mg.Call { w.push(if o.value == NONE { z } else { o.value }) }
+            w.append_copy(vec2(from, len))
+            w.append_copy(vec2(z, z))
+            let x = c.ir.x(X.Op { code: if m == Mg.Call { 0xf1 } else if m == Mg.Static { 0xfa } else { 0xf4 }, args: w })
+            let ok = c.ir.tmp(x)
+            let r = c.ir.call("retdata", [])
+            let data = c.ir.tmp(r)
+            Val { ty: c.t.tuple(vec2(BOOL, BYTES)), w: vec2(ok, data) }
+        }
+        .Send | .Transfer => {
+            let x = c.conv(a, vals[0], U256, false)?
+            if c.need("sendeth") { c.yul("function sendeth(x, v) -> ok { ok := call(mul(iszero(v), 2300), x, v, 0, 0, 0, 0) }") }
+            let r = c.ir.call("sendeth", vec2(words[0], x.w[0]))
+            let ok = c.ir.tmp(r)
+            if m == Mg.Send { return c.one(BOOL, ok) }
+            let bad = c.ir.not(ok)
+            let call = c.ir.call("rev_bubble", [])
+            c.rev_when(bad, call)
+            c.nothing()
+        }
+        .Push => {
+            let (slot, ty) = (words[0], words[1])
+            if c.t.is_bytes(ty) {
+                let b1 = c.t.of(Ty.FixB { n: 1 })
+                let b = if n == 0 { c.ir.n(0) } else { c.conv(a, vals[0], b1, false)?.w[0] }
+                let s = c.ir.tmp(slot)
+                let x = c.ir.call("sbpush", vec2(s, b))
+                c.ir.st(S.Do { x })
+                if n == 0 {
+                    let raw = c.ir.op1(0x54, s)
+                    let len = c.ir.call("sblen", vec1(raw))
+                    let one = c.ir.n(1)
+                    let last = c.ir.op2(0x03, len, one)
+                    c.pushed.push(Lv.SByte { slot: s, i: last })
+                }
+                return c.nothing()
+            }
+            let .Arr { elem, .. } = c.ty(ty) else { return c.wrong<Val>("push on this")? }
+            let v = Val { ty: VOID, w: [] }
+            if n == 1 {
+                let to = if c.t.is_value(elem) { elem } else if c.t.loc(vals[0].ty) == 0 { c.t.at(elem, LM) } else { c.t.at(elem, c.t.loc(vals[0].ty)) }
+                v = c.conv(a, vals[0], to, false)?
+                let w: Vec<u64> = []
+                for x in v.w { w.push(c.ir.tmp(x)) }
+                v.w = w
+            }
+            let s = c.ir.tmp(slot)
+            let l0 = c.ir.op1(0x54, s)
+            let len = c.ir.tmp(l0)
+            let top = c.ir.lit(low_mask(64))
+            let bad = c.ir.op2(0x11, len, top)
+            c.ir.st(S.PanicIf { c: bad, code: 0x41 })
+            let one = c.ir.n(1)
+            let more = c.ir.op2(0x01, len, one)
+            c.ir.do_op(0x55, vec2(s, more))
+            let place = c.elem_place(a, ty, s, len, false)?
+            if n == 1 { c.write(a, place, v)?; return c.nothing() }
+            c.pushed.push(place)
+            c.nothing()
+        }
+        .Pop => {
+            let (slot, ty) = (words[0], words[1])
+            if c.t.is_bytes(ty) { let x = c.ir.call("sbpop", vec1(slot)); c.ir.st(S.Do { x }); return c.nothing() }
+            let .Arr { elem, .. } = c.ty(ty) else { return c.wrong<Val>("pop on this")? }
+            let s = c.ir.tmp(slot)
+            let l0 = c.ir.op1(0x54, s)
+            let len = c.ir.tmp(l0)
+            let bad = c.ir.not(len)
+            c.ir.st(S.PanicIf { c: bad, code: 0x31 })
+            let one = c.ir.n(1)
+            let l1 = c.ir.op2(0x03, len, one)
+            let last = c.ir.tmp(l1)
+            let place = c.elem_place(a, ty, s, last, false)?
+            if c.t.is_value(elem) { let z = c.zero(a, elem)?; c.write(a, place, z)? }
+            else { let v = c.read(a, place)?; let f = c.clear(a, c.t.at(elem, LS))?; let x = c.ir.call(f, v.w); c.ir.st(S.Do { x }) }
+            c.ir.do_op(0x55, vec2(s, last))
+            c.nothing()
+        }
+        _ => c.no<Val>("this built-in")?
+    }
+}
+/// Whether a body may always revert, so that what follows the call isn't reached.
+/// ponytail: any call in it counts, so a pointer unassigned after such a call goes unnoticed; follow the calls if that matters.
+fn quits(a: Ast, s: u64) -> bool {
+    match a.st[s] {
+        .Block { items, .. } => { for i in items { if quits(a, i) { return true } }; false }
+        .Revert { .. } => true
+        .Asm { text } => text.contains("revert") || text.contains("return") || text.contains("invalid")
+        .Expr { e } => { if a.ex[e] is .Call { f, .. } { if a.ex[f] is .Name { name } { return name != "require" && name != "assert" } }; false }
+        _ => false
+    }
+}
+/// Does this expression name a custom error?
+fn C.is_error(c: C, a: Ast, f: u64) -> bool {
+    let path: Vec<str> = []
+    let e = f
+    while true {
+        match a.ex[e] { .Name { name } => { path.push(name.clone()); break }, .Member { base, name } => { path.push(name.clone()); e = base }, _ => return false }
+    }
+    path.reverse()
+    let ds = a.find_path(path, c.contract, c.file)
+    if ds.len() == 0 { return false }
+    ds[0] is .Error { .. }
+}

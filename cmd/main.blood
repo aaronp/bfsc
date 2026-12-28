@@ -1,0 +1,205 @@
+/// The same command as src/cli.ts, which is what npm installs: test/cli.test.ts runs both.
+namespace bfsc_cmd
+
+const VERSION: str = "0.1.0"
+const OUTPUT: str = "\"abi\",\"evm.bytecode.object\",\"evm.deployedBytecode.object\""
+
+/// A small, fast Solidity compiler. Experimental and unaudited: use solc for anything that holds value.
+@derive(cli.Command)
+@cli.Command(name: "bfsc", about: "A small, fast Solidity compiler. Experimental and unaudited: use solc for anything that holds value.", after_help: "Imports are found beside the file, in the working directory, or in node_modules.")
+pub struct Args {
+    @cli.Command(help: "Print the ABI")
+    abi: bool,
+    @cli.Command(help: "Print the creation code")
+    bin: bool,
+    @cli.Command(help: "Print the runtime code")
+    bin_runtime: bool,
+    @cli.Command(short: "o", help: "Write <Contract>.abi and <Contract>.bin there instead")
+    out: Option<str>,
+    @cli.Command(short: "c", help: "Only this contract")
+    contract: Option<str>,
+    @cli.Command(short: "r", help: "prefix=path: where imports that start with prefix are; repeatable")
+    remap: Vec<str>,
+    @cli.Command(help: "solc's standard JSON, stdin to stdout")
+    standard_json: bool,
+    @cli.Command(help: "Print the version")
+    version: bool,
+    @cli.Command(positional: true, help: "Solidity files")
+    files: Vec<str>,
+}
+/// Stops the program: what to print on stderr, and the exit status.
+struct Stop { msg: str, code: u8 }
+struct Unit { file: str, name: str, abi: str, bin: str, run: str }
+
+fn word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' }
+/// The paths `src` imports, skipping comments and strings.
+fn imports(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = src.len()
+    let open = false
+    while i < n {
+        let b = src.byte(i)
+        let next = if i + 1 < n { src.byte(i + 1) } else { 0 }
+        if b == '/' && next == '/' { while i < n && src.byte(i) != '\n' { i += 1 }; continue }
+        if b == '/' && next == '*' { i += 2; while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') { i += 1 }; i += 2; continue }
+        if b == '"' || b == '\'' {
+            let from = i + 1
+            i = from
+            while i < n && src.byte(i) != b && src.byte(i) != '\n' { i += if src.byte(i) == '\\' { 2 } else { 1 } }
+            if open && i <= n { out.push(src[from..i].clone()); open = false }
+            i += 1
+            continue
+        }
+        if word(b) { let from = i; while i < n && word(src.byte(i)) { i += 1 }; if src[from..i] == "import" { open = true }; continue }
+        if b == ';' { open = false }
+        i += 1
+    }
+    out
+}
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+fn dir(path: str) -> str { std.path.parent(path) catch { _ => "/" } }
+fn abs(cwd: str, path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }) }
+
+struct Load { cwd: str, remaps: Vec<(str, str)>, names: Vec<str>, texts: Vec<str> }
+fn Load.find(l: Load, name: str, from: str) -> str needs { std.sys.Fs } {
+    let here = abs(l.cwd, name)
+    if there(here) { return here }
+    let d = from.clone()
+    while true {
+        let p = std.path.join(std.path.join(d, "node_modules"), name)
+        if there(p) { return p }
+        let up = dir(d)
+        if up == d || up == "" { break }
+        d = up
+    }
+    ""
+}
+/// Reads the file at `path`, known to the compiler as `name`, and all it imports.
+fn Load.visit(mut l: Load, name: str, path: str) needs { std.sys.Fs } fails { Stop } {
+    if l.names.contains(name) { return }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Stop { msg: "bfsc: can't read $path as text", code: 1 } }
+    let found = imports(text)
+    l.names.push(name.clone())
+    l.texts.push(text)
+    for to in found {
+        if to.starts_with("./") || to.starts_with("../") {
+            let next = std.path.normalize(std.path.join(dir(path), to))
+            if !there(next) { fail Stop { msg: "bfsc: $name imports \"$to\", and there is no $next", code: 1 } }
+            let base = std.path.parent(name) catch { _ => "" }
+            l.visit(std.path.normalize(if base == "" { to.clone() } else { std.path.join(base, to) }), next)?
+            continue
+        }
+        // the longest prefix wins
+        let best: Option<(str, str)> = .None
+        let size: u64 = 0
+        for m in l.remaps { if to.starts_with(m.0) && (m.0.len() >= size) { size = m.0.len(); best = .Some((m.0.clone(), m.1.clone())) } }
+        let place = match best { .Some(m) => m.1.clone(), .None => "the working directory or node_modules" }
+        let next = match best { .Some(m) => abs(l.cwd, "${m.1}${to[m.0.len()..]}"), .None => l.find(to, dir(path)) }
+        if next == "" || !there(next) { fail Stop { msg: "bfsc: $name imports \"$to\", which is not in $place (see --remap)", code: 1 } }
+        l.visit(to, next)?
+    }
+}
+fn text_at(v: std.json.Value, path: [str]) -> str {
+    let at = v.clone()
+    for k in path { let next = match at.get_view(k) { .Some(x) => x.to_owned(), .None => return "" }; at = next }
+    at.as_str() ?? ""
+}
+fn compile(l: Load, files: Vec<str>) -> Vec<Unit> fails { Stop } {
+    let parts: Vec<str> = []
+    for i in 0..l.names.len() { parts.push("${std.json.encode(l.names[i])}:{\"content\":${std.json.encode(l.texts[i])}}") }
+    let raw = bfsc.compile("{\"language\":\"Solidity\",\"sources\":{${std.text.join(parts, ",")}},\"settings\":{\"outputSelection\":{\"*\":{\"*\":[$OUTPUT]}}}}")
+    let json = std.json.Value.parse(raw) catch { _ => fail Stop { msg: "bfsc: the compiler's answer isn't JSON. Please report the source that did it.", code: 1 } }
+    let wrong: Vec<str> = []
+    if json.get_view("errors") is .Some(es) { if es is .List { items } { for n in 0..items.len() {
+        let e = items[n].clone()
+        if text_at(e, ["severity"]) != "error" { continue }
+        let file = text_at(e, ["sourceLocation", "file"])
+        let kind = text_at(e, ["type"])
+        let line = ""
+        for i in 0..l.names.len() { if l.names[i] == file {
+            let at: u64 = 0
+            if e.get_view("sourceLocation") is .Some(x) { if x.get_view("start") is .Some(y) { at = y.as_u64() ?? 0 } }
+            let row: u64 = 1
+            for j in 0..std.num.min(at, l.texts[i].len()) { if l.texts[i].byte(j) == '\n' { row += 1 } }
+            line = ":$row"
+        } }
+        wrong.push("${if file == "" { "bfsc" } else { file }}$line: $kind: ${text_at(e, ["message"])}")
+        if kind == "Unsupported" { wrong.push("  This is a limit of bfsc, not necessarily a mistake: solc may compile it.") }
+    } } }
+    if wrong.len() > 0 { fail Stop { msg: std.text.join(wrong, "\n"), code: 1 } }
+    let out: Vec<Unit> = []
+    if json.get_view("contracts") is .Some(cs) { if cs is .Object { keys: fs, values: sets } { for i in 0..fs.len() {
+        if sets[i] is .Object { keys: names, values: vs } { for j in 0..names.len() {
+            let abi = match vs[j].get_view("abi") { .Some(x) => std.json.encode(x.to_owned()), .None => "[]" }
+            out.push(Unit { file: fs[i].clone(), name: names[j].clone(), abi, bin: text_at(vs[j], ["evm", "bytecode", "object"]), run: text_at(vs[j], ["evm", "deployedBytecode", "object"]) })
+        } }
+    } } }
+    out
+}
+fn run(o: Args) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    if o.version { std.sys.Stdio.write_out("bfsc $VERSION\n")?; return }
+    if o.standard_json {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        std.sys.Stdio.write_out(bfsc.compile(input))?
+        return
+    }
+    if o.files.len() == 0 { fail Stop { msg: "bfsc: no files given (see --help)", code: 2 } }
+    let l = Load { cwd: std.path.resolve(".")?, remaps: [], names: [], texts: [] }
+    for r in o.remap {
+        let i = r.find("=") catch { _ => 0 }
+        if i == 0 { fail Stop { msg: "bfsc: --remap takes prefix=path, not $r", code: 2 } }
+        l.remaps.push((r[..i].clone(), r[i + 1..].clone()))
+    }
+    let mine: Vec<str> = []
+    for f in o.files {
+        let p = abs(l.cwd, f)
+        if !there(p) { fail Stop { msg: "bfsc: no file $f", code: 1 } }
+        let name = std.path.relative(l.cwd, p)
+        l.visit(name, p)?
+        mine.push(name)
+    }
+    let all = compile(l, mine)?
+    // the files given, or anywhere if one contract is named
+    let chosen: Vec<Unit> = []
+    let far: Vec<Unit> = []
+    for c in all {
+        if o.contract is .Some(want) { if c.name != want { continue } }
+        if mine.contains(c.file) { chosen.push(c.clone()) } else if o.contract is .Some(_) { far.push(c.clone()) }
+    }
+    if chosen.len() == 0 { chosen = far }
+    if chosen.len() == 0 { fail Stop { msg: match o.contract { .Some(x) => "bfsc: no contract $x", .None => "bfsc: no contracts in these files" }, code: 1 } }
+    let text = ""
+    if o.out is .Some(to) {
+        for i in 0..chosen.len() { for j in 0..i { if chosen[i].name == chosen[j].name { fail Stop { msg: "bfsc: two contracts are called ${chosen[i].name}: compile their files into separate folders", code: 1 } } } }
+        std.sys.Fs.make_dir_all(to)?
+        for c in chosen {
+            std.sys.Fs.write(std.path.join(to, "${c.name}.abi"), std.bytes.of_str(c.abi))?
+            std.sys.Fs.write(std.path.join(to, "${c.name}.bin"), std.bytes.of_str(c.bin))?
+        }
+        text = "${chosen.len()} contract${if chosen.len() > 1 { "s" } else { "" }} in $to\n"
+    } else if o.abi || o.bin || o.bin_runtime {
+        for c in chosen {
+            let parts: Vec<str> = []
+            if o.abi { parts.push(c.abi.clone()) }
+            if o.bin { parts.push(c.bin.clone()) }
+            if o.bin_runtime { parts.push(c.run.clone()) }
+            // one thing asked for one contract: just that, for a pipe
+            if chosen.len() > 1 || parts.len() > 1 { text.push("======= ${c.file}:${c.name} =======\n") }
+            text.push("${std.text.join(parts, "\n")}\n")
+        }
+    } else {
+        for c in chosen { text.push("${c.name}  ${if c.run == "" { "abstract or interface" } else { "${c.run.len() / 2} bytes" }}  ${c.file}\n") }
+    }
+    std.sys.Stdio.write_out(text)?
+}
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        run(cli.parse<Args>(std.os.args())?)?
+        0
+    } catch {
+        Stop { msg, code } => { std.sys.Stdio.eprintln(msg); code },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bfsc: can't read or write $path"); 1 },
+        u => cli.report(u),
+    }
+}

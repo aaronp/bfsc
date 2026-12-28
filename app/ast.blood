@@ -1,0 +1,102 @@
+namespace bfsc
+
+/// Every refusal. `sure`: the source is certainly not Solidity 0.8.38, so solc would refuse it too. Otherwise it is
+/// something this compiler doesn't do, and the caller should ask solc.
+@derive(Show) pub struct Err { msg: str, at: u64, sure: bool }
+
+pub const NONE: u64 = 0xffff_ffff_ffff
+
+@derive(Copy, Eq, Show) pub enum Kind { Ident, Num, Punct, Str, Eof }
+pub struct Tok { kind: Kind, text: str, at: u64 }
+
+// The tree lives in vectors and refers by index. Positions are global: a file's base offset plus its own.
+
+pub enum Ex {
+    Num { text: str, unit: str }
+    Str { s: Vec<u8>, hex: bool }
+    Bool { v: bool }
+    Name { name: str }
+    Member { base: u64, name: str }
+    Index { base: u64, key: u64 }
+    Slice { base: u64, from: u64, to: u64 }
+    Call { f: u64, args: Vec<u64>, names: Vec<str> }
+    Opts { f: u64, names: Vec<str>, args: Vec<u64> }
+    Un { op: str, a: u64 }
+    Post { op: str, a: u64 }
+    Bin { op: str, a: u64, b: u64 }
+    Assign { op: str, a: u64, b: u64 }
+    Cond { c: u64, a: u64, b: u64 }
+    Tuple { items: Vec<u64> }
+    Arr { items: Vec<u64> }
+    New { ty: u64 }
+    Type { ty: u64 }
+    TypeOf { ty: u64 }
+}
+
+pub enum Tn {
+    Elem { name: str }
+    Path { names: Vec<str> }
+    Map { key: u64, value: u64, key_name: str, value_name: str }
+    Arr { elem: u64, len: u64 }
+    Fn { params: Vec<u64>, rets: Vec<u64>, vis: str, mutability: str }
+}
+
+pub struct Catch { name: str, params: Vec<u64>, body: u64 }
+
+pub enum St {
+    Block { items: Vec<u64>, unchecked: bool }
+    Var { vars: Vec<u64>, init: u64 }
+    Expr { e: u64 }
+    If { c: u64, a: u64, b: u64 }
+    While { c: u64, body: u64 }
+    DoWhile { c: u64, body: u64 }
+    For { init: u64, c: u64, post: u64, body: u64 }
+    Break
+    Continue
+    Return { e: u64 }
+    Emit { e: u64 }
+    Revert { e: u64 }
+    Try { call: u64, rets: Vec<u64>, body: u64, catches: Vec<Catch> }
+    Asm { text: str }
+    Hole
+}
+
+pub struct Var {
+    name: str, tn: u64, loc: str, vis: str, at: u64
+    constant: bool, immutable: bool, transient: bool, indexed: bool
+    init: u64, contract: u64, file: u64, over: Over
+}
+/// `override`, and the contracts it names.
+pub struct Over { set: bool, paths: Vec<Vec<str>> }
+pub struct Invoke { path: Vec<str>, args: Vec<u64>, called: bool, at: u64 }
+/// kind: function, constructor, receive, fallback, modifier. open: `virtual`
+pub struct Fn {
+    name: str, kind: str, params: Vec<u64>, rets: Vec<u64>, vis: str, mutability: str
+    invokes: Vec<Invoke>, body: u64, contract: u64, file: u64, at: u64, open: bool, over: Over
+}
+pub struct Struct { name: str, fields: Vec<u64>, contract: u64, file: u64 }
+pub struct Enum { name: str, items: Vec<str>, contract: u64 }
+pub struct Event { name: str, params: Vec<u64>, anonymous: bool, contract: u64, file: u64 }
+pub struct Udvt { name: str, tn: u64, contract: u64, file: u64 }
+/// `using lib for tn` (path) or `using {f, g as +} for tn` (fns with ops); tn NONE is `*`
+pub struct Using { paths: Vec<Vec<str>>, ops: Vec<str>, braces: bool, tn: u64, global: bool, file: u64, contract: u64, at: u64 }
+/// kind: contract, abstract, interface, library
+pub struct Contract { name: str, kind: str, bases: Vec<Invoke>, decls: Vec<(str, Decl)>, vars: Vec<u64>, fns: Vec<u64>, file: u64, at: u64 }
+pub struct Import { path: str, names: Vec<(str, str)>, alias: str, at: u64 }
+pub struct File { name: str, base: u64, imports: Vec<Import>, decls: Vec<(str, Decl)> }
+
+@derive(Copy, Eq, Show) pub enum Decl {
+    Contract { id: u64 }, Struct { id: u64 }, Enum { id: u64 }, Event { id: u64 }, Error { id: u64 }
+    Udvt { id: u64 }, Fn { id: u64 }, Var { id: u64 }, Module { id: u64 }, Local { id: u64 }
+}
+
+pub struct Ast {
+    ex: Vec<Ex>, ex_at: Vec<u64>, st: Vec<St>, st_at: Vec<u64>, tn: Vec<Tn>, tn_at: Vec<u64>
+    vars: Vec<Var>, fns: Vec<Fn>, structs: Vec<Struct>, enums: Vec<Enum>, events: Vec<Event>, errors: Vec<Event>
+    udvts: Vec<Udvt>, usings: Vec<Using>, contracts: Vec<Contract>, files: Vec<File>
+    /// filled by `link`: names per file, names per contract (inherited too, most derived first), and base order
+    scopes: Vec<Map<str, Vec<Decl>>>, members: Vec<Map<str, Vec<Decl>>>, lins: Vec<Vec<u64>>
+}
+pub fn Ast.new() -> Ast {
+    Ast { ex: [], ex_at: [], st: [], st_at: [], tn: [], tn_at: [], vars: [], fns: [], structs: [], enums: [], events: [], errors: [], udvts: [], usings: [], contracts: [], files: [], scopes: [], members: [], lins: [] }
+}
