@@ -1,6 +1,6 @@
 {
   "name": "bfsc",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "The bloody fast Solidity compiler: small, in wasm, with solc's standard JSON interface. Experimental and unaudited.",
   "keywords": [
