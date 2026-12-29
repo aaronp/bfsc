@@ -10,7 +10,7 @@ const sha = (parts: (string | Uint8Array)[]) => { const h = createHash('sha256')
 
 const VERSION_FILE = 'app/version.blood'
 export function hashes() {
-  const files = [...new Glob('{app,uint}/**/*.blood').scanSync(src), 'workspace.blood', 'build.sh', 'env.sh'].sort()
+  const files = [...new Glob('{app,uint}/**/*.blood').scanSync(src), 'workspace.blood', 'build.sh', 'env.sh', 'scripts/clang.sh'].sort()
   const of = (fs: string[]) => sha(fs.flatMap((f) => [f, '\0', readFileSync(join(src, f)), '\0']))
   return { SOURCE: of(files), BUILD: of(files.filter((f) => f !== VERSION_FILE)).slice(0, 8), WASM: sha([readFileSync(join(pkg, 'bfsc.wasm'))]) }
 }

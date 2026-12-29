@@ -8,7 +8,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/bfsc.XXXXXX"); trap 'rm -r "$work"' EXIT
 export XDG_CACHE_HOME=$work/cache; mkdir -p "$XDG_CACHE_HOME" "$work/src"
 cp -R "$here/app" "$here/cmd" "$here/uint" "$here/workspace.blood" "$work/src/"
 out=${OUT:-$work/bfsc.wasm}
-(cd "$work/src" && "$B" build bfsc.bfsc_compile --emit cdylib --target wasm32-unknown-unknown --opt z -o "$out")
+(cd "$work/src" && CLANG=$BLOOD_CC BLOOD_CC=$here/scripts/clang.sh "$B" build bfsc.bfsc_compile --emit cdylib --target wasm32-unknown-unknown --opt z -o "$out")
 sha256sum "$out" "$here/bfsc.wasm"
 cmp "$out" "$here/bfsc.wasm" || { echo "::error::bfsc.wasm is not what app/ builds to: run make build and commit it"; exit 1; }
 echo "ok: bfsc.wasm is what its sources build to"
