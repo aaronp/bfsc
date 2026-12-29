@@ -9,8 +9,8 @@ small as solc's optimizer makes.** [Try it in your browser](https://aaronp.githu
 | ... with solc's optimizer on | 92.3 ms | 7.7 ms | **92% less** (12× faster) |
 | Compile 220 OpenZeppelin files | 406 ms | 74 ms | **82% less** (5× faster) |
 | ... with solc's optimizer on | 711 ms | 75 ms | **89% less** (9× faster) |
-| In a browser: compile Token.sol | 165 ms | 11.5 ms | **93% less** (14× faster) |
-| In a browser: download, compressed | 7.3 MB | 0.27 MB | **96% less** |
+| In a browser: compile Token.sol | 165 ms | about 16 ms | **90% less** (10× faster) |
+| In a browser: download, compressed | 7.3 MB | 0.31 MB | **96% less** |
 | The program | 15.2 MB | 1.7 MB | **89% less** |
 | Token.sol's code, against solc without its optimizer | 8,379 bytes | 4,553 bytes | **46% less** |
 | Token.sol's code, against solc with it | 4,569 bytes | 4,553 bytes | the same |
@@ -63,8 +63,8 @@ A good way to use it is with solc behind it: when bfsc reports an error, compile
 
 - **Other bytecode, so other code hashes** and `CREATE2` addresses. Block explorers can't verify it yet. bfsc gives what they need
   for that: `metadata`, with its IPFS hash at the end of the code as solc has it, `devdoc`, `userdoc`, `storageLayout`,
-  `immutableReferences` and source maps. Explorers still have to add bfsc. There are no Swarm hashes, and an `astId` isn't
-  solc's number.
+  `immutableReferences` and source maps. There are no Swarm hashes, and an `astId` isn't solc's number.
+  [Pending support](#pending-support) says where explorers are with it.
 - **There is one way to compile, for Cancun and later.** An older `evmVersion` is refused. `optimizer` only goes into the metadata, and `viaIR` is ignored,
   with a warning: where Solidity leaves the order of evaluation open, bfsc follows solc without it.
 - **It refuses a few valid things**, with a message that says so: internal function pointers in storage; external ones in structs, in
@@ -72,6 +72,15 @@ A good way to use it is with solc behind it: when bfsc reports an error, compile
 - **It accepts a few invalid ones**, about 2% of random mistakes that solc refuses. [BACKLOG.md](BACKLOG.md) has the list.
 - **It reports the first error in each contract**, in its own words, and no warnings.
 - Gas is within about 1% of solc's on nearly everything we measured. Code size runs from 31% smaller to 30% larger.
+
+## Pending support
+
+Block explorers have to add bfsc before they can verify its contracts. None has yet.
+
+| | |
+|---|---|
+| Sourcify | requested: [argotorg/sourcify#3136](https://github.com/argotorg/sourcify/issues/3136) |
+| Blockscout | not requested yet |
 
 ## How it is checked
 
