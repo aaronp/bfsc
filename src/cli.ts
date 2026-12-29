@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 import { imports } from './imports'
-import { load, version } from './index'
+import { BUILD } from './built'
+import { load } from './index'
+import { VERSION } from './version'
 
 const USAGE = `usage: bfsc <file.sol…> [options]
 
@@ -67,7 +69,7 @@ const read = () => {
 const { values: o, positionals: files } = read()
 
 if (o.help) console.log(USAGE)
-else if (o.version) console.log(version.replace(/\+.*/, ''))
+else if (o.version) console.log(`bfsc ${VERSION}+commit.${BUILD}`) // Sourcify checks that a binary is the build it asked for
 else {
   const bfsc = load(readFileSync(new URL('../bfsc.wasm', import.meta.url)))
   const compile = (input: string) => { try { return bfsc.compile(input) } catch (e) { return die(`bfsc: the compiler crashed (${(e as Error).message}). Please report the source that did it.`) } }

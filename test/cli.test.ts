@@ -68,7 +68,12 @@ test('--standard-json, stdin to stdout, however long', () => {
   const r = bfsc(['--standard-json'], { stdin: JSON.stringify({ language: 'Solidity', sources: { 'C.sol': { content } }, settings: { outputSelection: { '*': { '*': ['abi', 'evm.bytecode.object'] } } } }) })
   expect(JSON.parse(r.out).contracts['C.sol'].C.abi.length).toBe(400)
 })
-test('--version is the package\'s', () => { expect(bfsc(['--version']).out).toBe(`bfsc ${version}\n`) })
+test('--version names the package\'s version and the build, as the metadata does', () => {
+  const r = JSON.parse(bfsc(['--standard-json'], { stdin: JSON.stringify({ language: 'Solidity', sources: { a: { content: 'contract A {}' } }, settings: { outputSelection: { '*': { '*': ['metadata'] } } } }) }).out)
+  const [, build, v] = /^0\.8\.38\+commit\.([0-9a-f]{8})\.bfsc\.(.*)$/.exec(JSON.parse(r.contracts.a.A.metadata).compiler.version)!
+  expect(v).toBe(version)
+  expect(bfsc(['--version']).out).toBe(`bfsc ${version}+commit.${build}\n`)
+})
 test('comments and strings that look like imports are not', () => {
   put({ 'Odd.sol': '// import "./gone.sol";\ncontract Odd { string s = "import"; string t = "./gone.sol"; string u = "/* "; }\nimport {Top as T} from "./src/Top.sol";' })
   expect(bfsc(['Odd.sol'])).toMatchObject({ code: 0, err: '' })

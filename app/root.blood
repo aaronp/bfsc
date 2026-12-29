@@ -29,12 +29,13 @@ fn asks(sel: Option<std.json.Value>, file: str, name: str, what: str) -> bool {
 /// solc's placeholder for a linker to fill in.
 fn code_json(a: Ast, b: Built, id: u64, libs: Map<str, str>, map: str, mut m: Meta) -> str fails { Err } {
     let o = b.objs.lookup(id) ?? Object.none()
-    // the ends of the code, now that every contract is built; `cborAuxdata` says where they are, as Solar does
+    // the ends of the code, now that every contract is built; `cborAuxdata` says where they are, as Solar does, `0x` and all: Sourcify
+    // drops two characters
     let ends: Vec<(str, Vec<str>)> = []
     for t in o.tails {
         let v = m.cbor(a, t.0, b)?
         for i in 0..v.len() { o.code[t.1 + i] = v[i] }
-        group(mut ends, "${a.files[a.contracts[t.0].file].name}:${a.contracts[t.0].name}", "{\"offset\":${t.1},\"value\":\"${std.text.to_hex(v)}\"}")
+        group(mut ends, "${a.files[a.contracts[t.0].file].name}:${a.contracts[t.0].name}", "{\"offset\":${t.1},\"value\":\"0x${std.text.to_hex(v)}\"}")
     }
     let links = o.links.clone()
     links.sort_by_key { l => l.1 }

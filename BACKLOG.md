@@ -13,7 +13,8 @@ when a check in `test/` would catch it coming back. *Good first* ones are small 
 
 1. **Block explorers.** They verify a contract by compiling it again, so they need to run bfsc, and Sourcify and Blockscout
    already do that for [Solar](https://github.com/paradigmxyz/solar), another compiler that isn't solc. bfsc gives
-   every output Sourcify's `SolarCompilation.ts` asks for. Next, a pull request to each. Etherscan decides for itself.
+   every output Sourcify's `SolarCompilation.ts` asks for. Next, an issue at Sourcify
+   and pull requests to Blockscout. Etherscan decides for itself.
 2. **Function pointers**: internal ones in storage, external ones in structs, memory arrays and events; packed encoding of nested arrays and structs.
 3. **Every error, with solc's codes and lines.** Today it reports the first per contract. Then warnings.
 4. **Speed of the checks** for unreachable code: `example/Token.sol` takes about half as long again as before they were added.

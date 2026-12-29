@@ -1,3 +1,5 @@
 // Written by build.sh: sha256 of the Blood sources and of the bfsc.wasm they gave.
-export const SOURCE = '26417972b79e069fc8278672f125797277582a2077c3ee8b119a9c46d5612ed1'
-export const WASM = '48de0c8a820258dccf78b9ddf33e232e436d0abad3cdd0f99e8c99a640d56137'
+export const SOURCE = '0220be64383540c7e1273f244be387b360c2b25f98f47411b5d84ccc79efd61b'
+export const WASM = '4d0a00f84c5b8952c4e6b56af53bf51d3dadd6862b4c51b25d9d3db3da335dc3'
+/** What metadata has in the place of solc's commit. */
+export const BUILD = '5091c1d8'

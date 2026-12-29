@@ -124,11 +124,12 @@ for (const [g, src] of Object.entries(groups)) {
       // the sources' hashes, which solc has too, cover files of several pieces
       if (end && o.metadata.length > 260_000) { same++; continue }
       if (code && !code.endsWith(tail)) { wrong(`end of ${f}:${n}`, tail, code.slice(-tail.length)); continue }
-      if (code && tail ? mine.at(-1)?.offset !== (code.length - tail.length) / 2 || mine.at(-1)?.value !== tail : mine.length) { wrong(`cborAuxdata of ${f}:${n}`, tail, JSON.stringify(mine)); continue }
+      if (code && tail ? mine.at(-1)?.offset !== (code.length - tail.length) / 2 || mine.at(-1)?.value !== `0x${tail}` : mine.length) { wrong(`cborAuxdata of ${f}:${n}`, tail, JSON.stringify(mine)); continue }
       // wherever a contract is inside another, it is the same contract
       for (const [who, places] of Object.entries<any>(o.evm.bytecode.cborAuxdata)) for (const p of places) {
         const at = who.lastIndexOf(':'), k = b.contracts[who.slice(0, at)][who.slice(at + 1)].evm.deployedBytecode.object
-        if (!k.endsWith(p.value) || o.evm.bytecode.object.slice(2 * p.offset, 2 * p.offset + p.value.length) !== p.value) wrong(`${who} in ${f}:${n}`)
+        const end = p.value.slice(2)
+        if (!p.value.startsWith('0x') || !k.endsWith(end) || o.evm.bytecode.object.slice(2 * p.offset, 2 * p.offset + end.length) !== end) wrong(`${who} in ${f}:${n}`)
       }
       same++
     }
